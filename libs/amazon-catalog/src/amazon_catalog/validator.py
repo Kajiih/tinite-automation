@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -16,7 +17,40 @@ _EAN_RE = re.compile(r"^\d{13}$")
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 _SCI_NOTATION_RE = re.compile(r"^\d+(?:\.\d+)?[eE][+-]?\d+$")
 _DIGITS_ONLY_RE = re.compile(r"^\d+$")
+_HTML_TAG_RE = re.compile(
+    r"<!--|</?(?:br|p|b|i|u|strong|em|ul|ol|li|div|span|h[1-6]|a|img|"
+    r"table|tr|td|th|hr|font|center|sup|sub|small|blockquote|pre|code|"
+    r"script|style|iframe)(?:\s[^<>]*)?/?>",
+    re.IGNORECASE,
+)
+_EMOJI_PICTOGRAPH_RE = re.compile(
+    r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u20E3"
+    r"\u231A-\u231B\u23E9-\u23F3\u23F8-\u23FA\u25FD-\u25FE\u2B1B-\u2B1C\u2B50\u2B55]"
+)
 _MIN_FULL_UPDATE_COLS = 20
+_MAX_TITLE_HARD = 200
+_MAX_TITLE_MODULAR = 75
+_MAX_HIGHLIGHT = 125
+_MAX_BACKEND_KEYWORD_BYTES = 249
+_MIN_TLD_LEN = 2
+
+_PARENT_FORBIDDEN_OFFER_PREFIXES = (
+    "condition_type#",
+    "condition_note#",
+    "purchasable_offer",
+    "list_price#",
+    "fulfillment_availability#",
+)
+
+_SKIP_TEXT_HYGIENE_PREFIXES = (
+    "::",
+    "amzn1.",
+    "contribution_sku#",
+    "product_type#",
+    "child_parent_sku_relationship#",
+    "compliance_media[",
+    "compliance_media#",
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +75,48 @@ def _as_float(val: ScalarValue | None) -> float | None:
         return None
 
 
+def _check_parent_row(
+    sku: str,
+    row: dict[str, ScalarValue],
+    var_theme: str,
+) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    if not var_theme:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "PARENT_MISSING_VARIATION_THEME",
+                sku,
+                "variation_theme#1.name",
+                "Parent SKU must declare variation_theme#1.name.",
+            ),
+        )
+    for key, val in row.items():
+        if not str(val).strip():
+            continue
+        if key == "fulfillment_availability#1.fulfillment_channel_code":
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "PARENT_HAS_FULFILLMENT",
+                    sku,
+                    key,
+                    "Parent SKU must not carry fulfillment_channel_code.",
+                ),
+            )
+        elif key.startswith(_PARENT_FORBIDDEN_OFFER_PREFIXES):
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "PARENT_HAS_OFFER_FIELD",
+                    sku,
+                    key,
+                    f"Parent SKU must not carry offer attribute {key!r}.",
+                ),
+            )
+    return issues
+
+
 def _check_variation(
     sku: str,
     row: dict[str, ScalarValue],
@@ -52,27 +128,8 @@ def _check_variation(
     var_theme = str(row.get("variation_theme#1.name", "")).strip()
 
     if parentage == "parent":
-        if not var_theme:
-            issues.append(
-                ValidationIssue(
-                    "error",
-                    "PARENT_MISSING_VARIATION_THEME",
-                    sku,
-                    "variation_theme#1.name",
-                    "Parent SKU must declare variation_theme#1.name.",
-                ),
-            )
-        if "fulfillment_availability#1.fulfillment_channel_code" in row:
-            issues.append(
-                ValidationIssue(
-                    "error",
-                    "PARENT_HAS_FULFILLMENT",
-                    sku,
-                    "fulfillment_availability#1.fulfillment_channel_code",
-                    "Parent SKU must not carry fulfillment_channel_code.",
-                ),
-            )
-    elif parentage == "child":
+        return _check_parent_row(sku, row, var_theme)
+    if parentage == "child":
         if not parent_sku:
             issues.append(
                 ValidationIssue(
@@ -261,6 +318,129 @@ def _check_schema_and_hygiene(
     return issues
 
 
+def _check_titles(
+    sku: str,
+    row: dict[str, ScalarValue],
+    schema: TemplateSchema,
+) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    raw_title = row.get("item_name#1.value")
+    raw_highlight = row.get("title_differentiation#1.value")
+    title = raw_title if isinstance(raw_title, str) else ""
+    highlight = raw_highlight if isinstance(raw_highlight, str) else ""
+    highlight_active = bool(highlight.strip()) and (
+        "title_differentiation#1.value" in schema.columns_by_canonical
+    )
+
+    if len(title) > _MAX_TITLE_HARD:
+        msg = f"Title is {len(title)} chars (hard Amazon limit is {_MAX_TITLE_HARD})."
+        issues.append(ValidationIssue("error", "TITLE_TOO_LONG", sku, "item_name#1.value", msg))
+    elif len(title) > _MAX_TITLE_MODULAR:
+        sev: Severity = "error" if highlight_active else "warning"
+        reason = (
+            f"Amazon suppresses Item Highlights when title exceeds {_MAX_TITLE_MODULAR} chars."
+            if highlight_active
+            else f"Exceeds Amazon {_MAX_TITLE_MODULAR}-char modular title guideline."
+        )
+        msg = f"Title is {len(title)} chars (> {_MAX_TITLE_MODULAR}): {reason}"
+        issues.append(
+            ValidationIssue(sev, "TITLE_EXCEEDS_MODULAR_LIMIT", sku, "item_name#1.value", msg),
+        )
+
+    if len(highlight) > _MAX_HIGHLIGHT:
+        msg = f"Item Highlight is {len(highlight)} chars (max {_MAX_HIGHLIGHT})."
+        issues.append(
+            ValidationIssue(
+                "error", "HIGHLIGHT_TOO_LONG", sku, "title_differentiation#1.value", msg
+            ),
+        )
+    return issues
+
+
+def _is_valid_https_url(text: str) -> bool:
+    if not text or any(ch.isspace() for ch in text) or not text.isascii():
+        return False
+    try:
+        parsed = urllib.parse.urlparse(text)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname
+    if host is None or "." not in host:
+        return False
+    labels = host.split(".")
+    if any(not lbl for lbl in labels) or len(labels[-1]) < _MIN_TLD_LEN or not labels[-1].isalpha():
+        return False
+    return bool(parsed.path.strip("/"))
+
+
+def _is_compliance_url_key(ckey: str) -> bool:
+    return ckey.startswith(("compliance_media[", "compliance_media#")) and ckey.endswith(
+        ".source_location"
+    )
+
+
+def _check_single_text_field(sku: str, ckey: str, raw_val: ScalarValue) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    if _is_compliance_url_key(ckey):
+        if isinstance(raw_val, str) and not raw_val:
+            return issues
+        if not isinstance(raw_val, str) or not _is_valid_https_url(raw_val):
+            msg = (
+                f"Compliance media URL {raw_val!r} must be a valid ASCII https:// document URL "
+                "without spaces."
+            )
+            issues.append(ValidationIssue("error", "INVALID_COMPLIANCE_URL", sku, ckey, msg))
+        return issues
+
+    if not isinstance(raw_val, str) or not raw_val:
+        return issues
+
+    if not ckey.startswith(_SKIP_TEXT_HYGIENE_PREFIXES):
+        if _EMOJI_PICTOGRAPH_RE.search(raw_val):
+            msg = f"Attribute {ckey!r} contains emoji or Unicode pictograph (Amazon 120010)."
+            issues.append(ValidationIssue("error", "EMOJI_IN_TEXT", sku, ckey, msg))
+        if _HTML_TAG_RE.search(raw_val):
+            msg = f"Attribute {ckey!r} contains HTML markup (forbidden by Amazon)."
+            issues.append(ValidationIssue("error", "HTML_IN_TEXT", sku, ckey, msg))
+    return issues
+
+
+def _check_text_and_compliance(
+    sku: str,
+    row: dict[str, ScalarValue],
+    schema: TemplateSchema,
+) -> list[ValidationIssue]:
+    issues = _check_titles(sku, row, schema)
+    keyword_slots: list[str] = []
+    for ckey, raw_val in sorted(row.items()):
+        issues.extend(_check_single_text_field(sku, ckey, raw_val))
+        if (
+            ckey.startswith("generic_keyword#")
+            and ckey.endswith(".value")
+            and isinstance(raw_val, str)
+            and raw_val
+        ):
+            keyword_slots.append(raw_val)
+
+    if keyword_slots:
+        combined = " ".join(keyword_slots)
+        byte_len = len(combined.encode("utf-8"))
+        if byte_len > _MAX_BACKEND_KEYWORD_BYTES:
+            msg = (
+                f"Backend keywords are {byte_len} UTF-8 bytes "
+                f"(Amazon requires < {_MAX_BACKEND_KEYWORD_BYTES + 1} bytes)."
+            )
+            issues.append(
+                ValidationIssue(
+                    "warning", "BACKEND_KEYWORDS_TOO_LONG", sku, "generic_keyword#1.value", msg
+                ),
+            )
+    return issues
+
+
 def validate_rows(
     resolved_rows: list[dict[str, ScalarValue]],
     schema: TemplateSchema,
@@ -298,5 +478,6 @@ def validate_rows(
         issues.extend(_check_variation(sku, row, parent_themes))
         issues.extend(_check_fulfillment_and_id(sku, row))
         issues.extend(_check_schema_and_hygiene(sku, row, schema))
+        issues.extend(_check_text_and_compliance(sku, row, schema))
 
     return issues

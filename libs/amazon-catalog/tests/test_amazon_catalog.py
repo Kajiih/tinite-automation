@@ -129,6 +129,7 @@ def _make_feed256_template(path: Path) -> Path:
             f"purchasable_offer[{mkt}][audience=ALL]#1.our_price#1.schedule#1.value_with_tax",
         ),
         ("R", "Browse Node", f"recommended_browse_nodes[{mkt}]#1.value"),
+        ("S", "Highlight", f"title_differentiation[{mkt}][language_tag=nl_NL]#1.value"),
     ]
     r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
     r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
@@ -149,7 +150,7 @@ def _make_feed256_template(path: Path) -> Path:
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        '<dimension ref="A1:R6"/>'
+        '<dimension ref="A1:S6"/>'
         "<sheetData>"
         f"{r1}"
         f'<row r="4">{r4}</row>'
@@ -533,3 +534,132 @@ def test_catalog_merge_preserves_diverging_shared_keys_as_marketplace_overrides(
         ]
         == "SIZE"
     )
+
+
+@pytest.mark.parametrize(
+    ("title", "highlight", "expected_codes"),
+    [
+        ("A" * 75, "B" * 125, set()),
+        ("A" * 76, "", {("warning", "TITLE_EXCEEDS_MODULAR_LIMIT")}),
+        ("A" * 76, "Short highlight", {("error", "TITLE_EXCEEDS_MODULAR_LIMIT")}),
+        ("A" * 200, "", {("warning", "TITLE_EXCEEDS_MODULAR_LIMIT")}),
+        ("A" * 201, "", {("error", "TITLE_TOO_LONG")}),
+        ("A" * 50, "B" * 126, {("error", "HIGHLIGHT_TOO_LONG")}),
+    ],
+)
+def test_validator_enforces_modular_title_and_highlight_limits(
+    tmp_path: Path,
+    title: str,
+    highlight: str,
+    expected_codes: set[tuple[str, str]],
+) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    schema = load_template_schema(tpl)
+    row: dict[str, ScalarValue] = {
+        "contribution_sku#1.value": "ITEM-1",
+        "product_type#1.value": "SANITARY_NAPKIN",
+        "::record_action": "partial_update",
+        "item_name#1.value": title,
+    }
+    if highlight:
+        row["title_differentiation#1.value"] = highlight
+    issues = [i for i in validate_rows([row], schema) if i.code != "UNMAPPED_ATTRIBUTE"]
+    assert {(i.severity, i.code) for i in issues} == expected_codes
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://cdn.example.com/manual.pdf",
+        "https://cdn.example.com/manual with space.pdf",
+        " https://cdn.example.com/manual.pdf ",
+        "   ",
+        "https://localhost/manual.pdf",
+        "https://a.b@localhost/manual.pdf",
+        "https://example.com",
+        "https://example.com/",
+        "https://[bad/manual.pdf",
+        "https://cdn.example.com/manuel_été.pdf",
+        12345,
+    ],
+)
+def test_validator_rejects_single_fault_compliance_urls(
+    tmp_path: Path,
+    bad_url: ScalarValue,
+) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    schema = load_template_schema(tpl)
+    for key in (
+        "compliance_media[content_type=user_manual]#1.source_location",
+        "compliance_media#1.source_location",
+    ):
+        row: dict[str, ScalarValue] = {
+            "contribution_sku#1.value": "ITEM-URL",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "::record_action": "partial_update",
+            key: bad_url,
+        }
+        issues = [i for i in validate_rows([row], schema) if i.code != "UNMAPPED_ATTRIBUTE"]
+        assert {(i.severity, i.code) for i in issues} == {("error", "INVALID_COMPLIANCE_URL")}
+
+
+def test_validator_enforces_text_hygiene_parent_offers_and_keywords(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    schema = load_template_schema(tpl)
+
+    # Clean EU copy with accents, currency, <XL> / < 5 cm prose, offer fields, and 249 UTF-8 bytes
+    clean_row: dict[str, ScalarValue] = {
+        "contribution_sku#1.value": "CLEAN-EU",
+        "product_type#1.value": "SANITARY_NAPKIN",
+        "::record_action": "partial_update",
+        "item_name#1.value": "AcmeBrand \u2013 5 Pads (<XL>, < 5 cm, 39,99 €) éüłå",
+        "bullet_point#1.value": "Taille <L ou >XL • 100 % coton, « zéro déchet »",
+        "generic_keyword#1.value": ("é" * 124) + "a",  # 249 UTF-8 bytes exactly
+        "condition_type#1.value": "new_new",
+        "purchasable_offer[audience=ALL]#1.our_price#1.schedule#1.value_with_tax": 39.99,
+        "list_price#1.value_with_tax": 39.99,
+        "compliance_media[content_type=user_manual]#1.source_location": (
+            "https://cdn.example.com/files/manual_FR.pdf?v=123"
+        ),
+    }
+    clean_issues = [i for i in validate_rows([clean_row], schema) if i.code != "UNMAPPED_ATTRIBUTE"]
+    assert clean_issues == []
+
+    bad_rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "BAD-TEXT",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "::record_action": "partial_update",
+            "item_name#1.value": "Soft Pads ⭐",
+            "product_description#1.value": "Line 1<br>Line 2 <!-- hidden -->",
+            "generic_keyword#1.value": "a" * 130,
+            "generic_keyword#2.value": "b" * 130,  # 261 combined UTF-8 bytes
+        },
+        {
+            "contribution_sku#1.value": "BAD-PARENT",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "::record_action": "partial_update",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "SIZE",
+            "condition_type#1.value": "new_new",
+            "list_price#1.value_with_tax": 29.99,
+            "purchasable_offer[audience=B2B]#1.our_price#1.schedule#1.value_with_tax": 24.99,
+            "fulfillment_availability#1.quantity": 10,
+        },
+    ]
+    issues = [i for i in validate_rows(bad_rows, schema) if i.code != "UNMAPPED_ATTRIBUTE"]
+    got = {(i.sku, i.severity, i.code, i.attribute) for i in issues}
+    assert got == {
+        ("BAD-TEXT", "error", "EMOJI_IN_TEXT", "item_name#1.value"),
+        ("BAD-TEXT", "error", "HTML_IN_TEXT", "product_description#1.value"),
+        ("BAD-TEXT", "warning", "BACKEND_KEYWORDS_TOO_LONG", "generic_keyword#1.value"),
+        ("BAD-PARENT", "error", "PARENT_HAS_OFFER_FIELD", "condition_type#1.value"),
+        ("BAD-PARENT", "error", "PARENT_HAS_OFFER_FIELD", "list_price#1.value_with_tax"),
+        (
+            "BAD-PARENT",
+            "error",
+            "PARENT_HAS_OFFER_FIELD",
+            "purchasable_offer[audience=B2B]#1.our_price#1.schedule#1.value_with_tax",
+        ),
+        ("BAD-PARENT", "error", "PARENT_HAS_OFFER_FIELD", "fulfillment_availability#1.quantity"),
+    }
