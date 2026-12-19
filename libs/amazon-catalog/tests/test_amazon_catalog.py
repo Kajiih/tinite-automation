@@ -339,7 +339,13 @@ def test_is_strictly_required(label: str, *, expected: bool) -> None:
     assert is_strictly_required(label) is expected
 
 
-def _make_processing_summary(path: Path) -> Path:
+def _make_processing_summary(
+    path: Path,
+    *,
+    summary_sheet_name: str = "Overzicht van de verwerkte feed",
+    err_cat: str = "FOUT",
+    warn_cat: str = "WAARSCHUWING",
+) -> Path:
     qs = urllib.parse.urlencode({
         "feedType": "256",
         "timestamp": "2026-12-19T13:49:47Z",
@@ -367,7 +373,7 @@ def _make_processing_summary(path: Path) -> Path:
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<sheets>"
-        '<sheet name="Overzicht van de verwerkte feed" sheetId="1" r:id="rId1"/>'
+        f'<sheet name="{summary_sheet_name}" sheetId="1" r:id="rId1"/>'
         '<sheet name="Sjabloon" sheetId="2" r:id="rId2"/>'
         "</sheets></workbook>"
     )
@@ -394,7 +400,7 @@ def _make_processing_summary(path: Path) -> Path:
         '<row r="18">'
         '<c r="B18"><v>1</v></c>'
         '<c r="C18" t="inlineStr"><is><t>100540</t></is></c>'
-        '<c r="D18" t="inlineStr"><is><t>WAARSCHUWING</t></is></c>'
+        f'<c r="D18" t="inlineStr"><is><t>{warn_cat}</t></is></c>'
         '<c r="E18" t="inlineStr"><is><t>NL</t></is></c>'
         '<c r="F18" t="inlineStr"><is><t>Doc rejected</t></is></c>'
         '<c r="G18" t="inlineStr"><is><t>B7</t></is></c>'
@@ -403,7 +409,7 @@ def _make_processing_summary(path: Path) -> Path:
         '<row r="19">'
         '<c r="B19"><v>2</v></c>'
         '<c r="C19" t="inlineStr"><is><t>8541</t></is></c>'
-        '<c r="D19" t="inlineStr"><is><t>FOUT</t></is></c>'
+        f'<c r="D19" t="inlineStr"><is><t>{err_cat}</t></is></c>'
         '<c r="E19" t="inlineStr"><is><t>NL</t></is></c>'
         '<c r="F19" t="inlineStr"><is><t>EAN mismatch</t></is></c>'
         '<c r="G19" t="inlineStr"><is><t>N8</t></is></c>'
@@ -449,8 +455,26 @@ def _make_processing_summary(path: Path) -> Path:
     return path
 
 
-def test_parse_processing_summary_extracts_counts_statuses_and_findings(tmp_path: Path) -> None:
-    summary = _make_processing_summary(tmp_path / "nl-summary.xlsm")
+@pytest.mark.parametrize(
+    ("sheet_name", "warn_cat", "err_cat"),
+    [
+        ("Overzicht van de verwerkte feed", "WAARSCHUWING", "FOUT"),
+        ("Sammanfattning av flödesbearbet", "VARNING", "FEL"),
+        ("Podsumowanie przetwarzania kana", "OSTRZEŻENIE", "BŁĄD"),
+    ],
+)
+def test_parse_processing_summary_extracts_counts_statuses_and_findings(
+    tmp_path: Path,
+    sheet_name: str,
+    warn_cat: str,
+    err_cat: str,
+) -> None:
+    summary = _make_processing_summary(
+        tmp_path / "summary.xlsm",
+        summary_sheet_name=sheet_name,
+        warn_cat=warn_cat,
+        err_cat=err_cat,
+    )
     rep = parse_processing_summary(summary)
     assert rep.country == "NL"
     assert rep.processed_count == 2
