@@ -1,0 +1,121 @@
+"""Schema diffing and lossless compilation from Canonical Catalog -> Amazon feedType=256 .xlsm."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from amazon_catalog.ooxml import write_rows_surgically
+from amazon_catalog.schema import load_template_schema
+from amazon_catalog.validator import validate_rows
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from amazon_catalog.catalog import Catalog
+    from amazon_catalog.schema import TemplateSchema
+    from amazon_catalog.validator import ValidationIssue
+
+
+@dataclass(frozen=True)
+class DiffReport:
+    """Comparison of a canonical Catalog against a target Amazon template schema."""
+
+    country: str
+    template_timestamp: str
+    mapped_attributes: tuple[str, ...]
+    unmapped_catalog_attributes: tuple[str, ...]
+    missing_required_attributes: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
+    issues: tuple[ValidationIssue, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class CompileResult:
+    """Result of compiling a canonical Catalog into a fresh Amazon template copy."""
+
+    output_path: Path
+    country: str
+    row_count: int
+    issues: tuple[ValidationIssue, ...]
+
+
+def diff_catalog_vs_template(
+    catalog: Catalog,
+    template_path: Path,
+    *,
+    record_action: str = "partial_update",
+) -> DiffReport:
+    """Diff a canonical Catalog against a target Amazon template and run pre-upload validation."""
+    schema = load_template_schema(template_path)
+    resolved_rows = [
+        item.resolved_attributes(schema.country, record_action=record_action)
+        for item in catalog.items
+    ]
+    used_keys = {k for row in resolved_rows for k in row}
+    mapped = tuple(sorted(k for k in used_keys if k in schema.columns_by_canonical))
+    unmapped = tuple(sorted(k for k in used_keys if k not in schema.columns_by_canonical))
+
+    missing_req: list[tuple[str, str, str]] = []
+    for ckey, cdef in sorted(schema.columns_by_canonical.items()):
+        if cdef.is_required and ckey not in used_keys:
+            missing_req.append((ckey, cdef.label, cdef.required))
+
+    issues = tuple(validate_rows(resolved_rows, schema))
+    return DiffReport(
+        country=schema.country,
+        template_timestamp=schema.timestamp,
+        mapped_attributes=mapped,
+        unmapped_catalog_attributes=unmapped,
+        missing_required_attributes=tuple(missing_req),
+        issues=issues,
+    )
+
+
+def compile_to_template(
+    catalog: Catalog,
+    template_path: Path,
+    output_path: Path,
+    *,
+    record_action: str = "partial_update",
+    allow_errors: bool = False,
+) -> CompileResult:
+    """Compile a canonical Catalog into a fresh Amazon `feedType=256` `.xlsm` copy."""
+    schema: TemplateSchema = load_template_schema(template_path)
+    if schema.fmt != "feedType256":
+        msg = f"Target must be feedType=256 (.xlsm), got {schema.fmt} ({template_path.name})."
+        raise ValueError(msg)
+
+    resolved_rows = [
+        item.resolved_attributes(schema.country, record_action=record_action)
+        for item in catalog.items
+    ]
+    issues = validate_rows(resolved_rows, schema)
+    errors = [iss for iss in issues if iss.severity == "error"]
+    if errors and not allow_errors:
+        summary = "\n".join(f"  [{e.code}] {e.sku} ({e.attribute}): {e.message}" for e in errors)
+        msg = f"Refusing to compile due to {len(errors)} validation error(s):\n{summary}"
+        raise ValueError(msg)
+
+    sheet_rows: list[dict[int, str | float]] = []
+    for row in resolved_rows:
+        cells: dict[int, str | float] = {}
+        for ckey, val in row.items():
+            col_def = schema.columns_by_canonical.get(ckey)
+            if col_def is None:
+                continue
+            cells[col_def.index] = schema.localize(ckey, value=val)
+        sheet_rows.append(cells)
+
+    write_rows_surgically(
+        template_path,
+        output_path,
+        sheet_zip_path=schema.sheet_zip_path,
+        data_row_start=schema.data_row,
+        rows=sheet_rows,
+    )
+    return CompileResult(
+        output_path=output_path,
+        country=schema.country,
+        row_count=len(sheet_rows),
+        issues=tuple(issues),
+    )

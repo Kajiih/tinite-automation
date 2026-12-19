@@ -4,7 +4,7 @@ version = "0.2.5"
 description = "Tinite Automation - Amazon VAT Transaction Reporting and ASIN Asset Automation Monorepo"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["vat-report", "image-renamer", "b2b-vat", "invoice-downloader", "web-hub"]
+dependencies = ["vat-report", "image-renamer", "b2b-vat", "invoice-downloader", "amazon-catalog", "web-hub"]
 
 [dependency-groups]
 dev = ["poethepoet>=0.48.0", "pytest>=8.0.0", "ruff>=0.16.5", "ty>=0.0.75"]
@@ -17,6 +17,7 @@ vat-report = { workspace = true }
 image-renamer = { workspace = true }
 b2b-vat = { workspace = true }
 invoice-downloader = { workspace = true }
+amazon-catalog = { workspace = true }
 web-hub = { workspace = true }
 
 [tool.pytest.ini_options]
@@ -26,6 +27,7 @@ testpaths = [
     "libs/image-renamer/tests",
     "libs/b2b-vat/tests",
     "libs/invoice-downloader/tests",
+    "libs/amazon-catalog/tests",
     "apps/web-hub/tests",
 ]
 pythonpath = [
@@ -33,6 +35,7 @@ pythonpath = [
     "libs/image-renamer/src",
     "libs/b2b-vat/src",
     "libs/invoice-downloader/src",
+    "libs/amazon-catalog/src",
     "apps/web-hub/src",
 ]
 
@@ -67,11 +70,11 @@ fix = true
         "undocumented-public-class",
         "undocumented-public-method",
         "undocumented-public-function",
-        "missing-return-type-undocumented-public-function",
-        "missing-type-function-argument",
-        "unused-method-argument",
-        "too-many-arguments",
-        "too-many-positional-arguments",
+        "missing-return-annotation-for-public-function",
+        "unannotated-parameter",
+        "unused-method-parameter",
+        "too-many-parameters",
+        "too-many-positional-parameters",
     ] }
     future-annotations = true
 

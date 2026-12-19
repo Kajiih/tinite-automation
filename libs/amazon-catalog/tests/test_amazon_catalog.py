@@ -1,0 +1,500 @@
+"""Tests for amazon-catalog schema parsing, import, validation, and surgical OOXML compile."""
+
+from __future__ import annotations
+
+import base64
+import json
+import urllib.parse
+import zipfile
+from typing import TYPE_CHECKING
+
+import pytest
+from amazon_catalog.catalog import Catalog, ProductItem
+from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
+from amazon_catalog.importer import import_workbook
+from amazon_catalog.ooxml import read_sheet_rows
+from amazon_catalog.report import parse_processing_summary
+from amazon_catalog.schema import is_strictly_required, load_template_schema
+from amazon_catalog.validator import validate_rows
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from amazon_catalog.catalog import ScalarValue
+
+_WB_CT = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+_WS_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+_REL_CT = "application/vnd.openxmlformats-package.relationships+xml"
+_WS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+
+_CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    f'<Default Extension="rels" ContentType="{_REL_CT}"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    f'<Override PartName="/xl/workbook.xml" ContentType="{_WB_CT}"/>'
+    f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_WS_CT}"/>'
+    "</Types>"
+)
+
+_WORKBOOK_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    '<sheets><sheet name="Sjabloon" sheetId="1" r:id="rId1"/></sheets>'
+    "</workbook>"
+)
+
+_RELS_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    f'<Relationship Id="rId1" Type="{_WS_REL}" Target="worksheets/sheet1.xml"/>'
+    "</Relationships>"
+)
+
+
+def _make_feed256_template(path: Path) -> Path:
+    mkt = "marketplace_id=A1805IZSGTT6HS"
+    aliases = [
+        {
+            "attribute": "::record_action",
+            "aliases": {
+                "Bewerken (gedeeltelijke update)": "partial_update",
+                "Aanmaken of vervangen (volledige update)": "full_update",
+            },
+        },
+        {
+            "attribute": f"parentage_level[{mkt}]#1.value",
+            "aliases": {"Ouder": "parent", "Kind": "child"},
+        },
+        {
+            "attribute": "variation_theme#1.name",
+            "aliases": {"MAAT": "SIZE", "KLEUR/MAAT": "COLOR/SIZE"},
+        },
+        {
+            "attribute": "fulfillment_availability#1.fulfillment_channel_code",
+            "aliases": {
+                "Fulfillment by Amazon (EU)": "AMAZON_EU",
+                "Fulfillment by Merchant (standaard)": "DEFAULT",
+            },
+        },
+        {
+            "attribute": f"batteries_required[{mkt}]#1.value",
+            "aliases": {"Ja": "true", "Nee": "false"},
+        },
+        {"attribute": f"item_weight[{mkt}]#1.unit", "aliases": {"Gram": "grams"}},
+        {"attribute": f"item_package_weight[{mkt}]#1.unit", "aliases": {"Gram": "grams"}},
+        {
+            "attribute": (
+                f"purchasable_offer[{mkt}][audience=ALL]#1.our_price#1.schedule#1.value_with_tax"
+            ),
+            "aliases": {"Aanbieding verwijderen": "amzn1.volt.cv.delete_ump_variant"},
+        },
+    ]
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-05-14T15:24:44Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"SANITARY_NAPKIN").decode(),
+        "attributeSettings": base64.b64encode(json.dumps(aliases).encode()).decode(),
+    })
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Producttype", "product_type#1.value"),
+        ("C", "Actie", "::record_action"),
+        ("D", "Niveau", f"parentage_level[{mkt}]#1.value"),
+        ("E", "Parent SKU", f"child_parent_sku_relationship[{mkt}]#1.parent_sku"),
+        ("F", "Variatie", "variation_theme#1.name"),
+        ("G", "Titel", f"item_name[{mkt}][language_tag=nl_NL]#1.value"),
+        ("H", "Fabrikant", f"manufacturer[{mkt}][language_tag=nl_NL]#1.value"),
+        ("I", "ID Type", "amzn1.volt.ca.product_id_type"),
+        ("J", "ID Value", "amzn1.volt.ca.product_id_value"),
+        ("K", "FBA", "fulfillment_availability#1.fulfillment_channel_code"),
+        ("L", "Batterijen", f"batteries_required[{mkt}]#1.value"),
+        ("M", "Gewicht", f"item_weight[{mkt}]#1.value"),
+        ("N", "Gewicht Eenheid", f"item_weight[{mkt}]#1.unit"),
+        ("O", "Pakket Gewicht", f"item_package_weight[{mkt}]#1.value"),
+        ("P", "Pakket Eenheid", f"item_package_weight[{mkt}]#1.unit"),
+        (
+            "Q",
+            "Prijs",
+            f"purchasable_offer[{mkt}][audience=ALL]#1.our_price#1.schedule#1.value_with_tax",
+        ),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    strict_dvs = "".join(
+        f'<dataValidation type="list" showInputMessage="1" showErrorMessage="1" '
+        f'sqref="{col}7:{col}100"><formula1>"A,B"</formula1></dataValidation>'
+        for col in ("C", "D", "F", "K", "L", "N", "P")
+    )
+    open_dv = (
+        '<dataValidation type="list" showInputMessage="1" sqref="Q7:Q100">'
+        '<formula1>"Aanbieding verwijderen"</formula1></dataValidation>'
+    )
+    dv = f'<dataValidations count="8">{strict_dvs}{open_dv}</dataValidations>'
+    qs_esc = qs.replace("&", "&amp;")
+    r1 = f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs_esc}</t></is></c></row>'
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<dimension ref="A1:Q6"/>'
+        "<sheetData>"
+        f"{r1}"
+        f'<row r="4">{r4}</row>'
+        f'<row r="5">{r5}</row>'
+        "</sheetData>"
+        f"{dv}"
+        "</worksheet>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return path
+
+
+def test_compile_preserves_ooxml_and_localizes_via_row1_aliases(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    out = tmp_path / "nl_out.xlsm"
+
+    cat = Catalog(
+        name="demo",
+        items=[
+            ProductItem(
+                sku="ITEM-XL",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "manufacturer#1.value": "AcmeBrand",
+                    "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+                    "batteries_required#1.value": False,
+                    "item_weight#1.value": 230,
+                    "item_weight#1.unit": "grams",
+                    "item_package_weight#1.value": 250,
+                    "item_package_weight#1.unit": "grams",
+                },
+                marketplaces={
+                    "NL": {
+                        "item_name#1.value": "AcmeBrand Night",
+                        "amzn1.volt.ca.product_id_type": "EAN",
+                        "amzn1.volt.ca.product_id_value": "1234567890123",
+                    },
+                },
+            ),
+            ProductItem(
+                sku="ITEM-PARENT",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "variation_theme#1.name": "SIZE",
+                    "manufacturer#1.value": "AcmeBrand",
+                    "batteries_required#1.value": False,
+                },
+                marketplaces={"NL": {"item_name#1.value": "AcmeBrand Parent"}},
+            ),
+            ProductItem(
+                sku="ITEM-M",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "ITEM-PARENT",
+                    "variation_theme#1.name": "SIZE",
+                    "manufacturer#1.value": "AcmeBrand",
+                    "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+                    "batteries_required#1.value": False,
+                },
+                marketplaces={"NL": {"item_name#1.value": "AcmeBrand Day"}},
+            ),
+        ],
+    )
+
+    res = compile_to_template(cat, tpl, out, record_action="partial_update")
+    assert res.row_count == 3
+    assert res.country == "NL"
+    assert not any(i.severity == "error" for i in res.issues)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        assert "macroEnabled" in zf.read("[Content_Types].xml").decode()
+        sheet_raw = zf.read("xl/worksheets/sheet1.xml").decode()
+        assert '<dataValidations count="8">' in sheet_raw
+        rows = read_sheet_rows(zf, "xl/worksheets/sheet1.xml")
+
+    assert rows[7][3] == "Bewerken (gedeeltelijke update)"
+    assert rows[7][10] == "1234567890123"
+    assert rows[7][11] == "Fulfillment by Amazon (EU)"
+    assert rows[7][12] == "Nee"
+    assert rows[8][4] == "Ouder"
+    assert rows[8][6] == "MAAT"
+    assert rows[9][4] == "Kind"
+
+    reimported = import_workbook(out)
+    assert [i.sku for i in reimported.catalog.items] == [
+        "ITEM-XL",
+        "ITEM-PARENT",
+        "ITEM-M",
+    ]
+    shared0 = reimported.catalog.items[0].shared
+    assert shared0["fulfillment_availability#1.fulfillment_channel_code"] == "AMAZON_EU"
+    assert shared0["batteries_required#1.value"] is False
+    assert reimported.catalog.items[1].shared["parentage_level#1.value"] == "parent"
+
+
+def test_validator_blocks_catalog_breaking_errors_and_warns_on_hygiene(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    schema = load_template_schema(tpl)
+
+    bad_rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "ITEM-XL",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "::record_action": "partial_update",
+            "manufacturer#1.value": "64808031",
+            "amzn1.volt.ca.product_id_type": "EAN",
+            "amzn1.volt.ca.product_id_value": "1.23456E+12",
+            "fulfillment_availability#1.fulfillment_channel_code": "DEFAULT",
+            "item_weight#1.value": 230,
+            "item_weight#1.unit": "grams",
+            "item_package_weight#1.value": 15,
+            "item_package_weight#1.unit": "grams",
+            "purchasable_offer[audience=ALL]#1.our_price#1.schedule#1.value_with_tax": 39.99,
+        },
+        {
+            "contribution_sku#1.value": "ITEM-PARENT",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "::record_action": "partial_update",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "model-sizename",
+        },
+    ]
+
+    issues = validate_rows(bad_rows, schema)
+    codes = {(i.severity, i.code) for i in issues}
+    assert ("error", "FBM_CHANNEL_DETECTED") in codes
+    assert ("error", "SCIENTIFIC_NOTATION_ID") in codes
+    assert ("error", "INVALID_ENUM_VALUE") in codes
+    enum_attrs = {i.attribute for i in issues if i.code == "INVALID_ENUM_VALUE"}
+    assert enum_attrs == {"variation_theme#1.name"}
+    assert ("warning", "NUMERIC_MANUFACTURER") in codes
+    assert ("warning", "PACKAGE_LIGHTER_THAN_ITEM") in codes
+
+    bad_cat = Catalog(
+        items=[
+            ProductItem(
+                sku="BAD",
+                product_type="SANITARY_NAPKIN",
+                shared={"fulfillment_availability#1.fulfillment_channel_code": "DEFAULT"},
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="Refusing to compile"):
+        compile_to_template(bad_cat, tpl, tmp_path / "blocked.xlsm")
+
+
+def test_diff_reports_unmapped_attributes(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    cat = Catalog(
+        items=[
+            ProductItem(
+                sku="ITEM-XL",
+                product_type="SANITARY_NAPKIN",
+                shared={"nonexistent_field#1.value": "x"},
+            ),
+        ],
+    )
+    rep = diff_catalog_vs_template(cat, tpl)
+    assert rep.country == "NL"
+    assert rep.unmapped_catalog_attributes == ("nonexistent_field#1.value",)
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Vereist", True),
+        ("Obligatoire", True),
+        ("Required", True),
+        ("Erforderlich", True),
+        ("Voorwaardelijk vereist", False),
+        ("Requis à titre conditionnel", False),
+        ("Conditionally Required", False),
+        ("Optioneel", False),
+        ("", False),
+    ],
+)
+def test_is_strictly_required(label: str, *, expected: bool) -> None:
+    assert is_strictly_required(label) is expected
+
+
+def _make_processing_summary(path: Path) -> Path:
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-19T13:49:47Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "isProcessingSummary": "true",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"SANITARY_NAPKIN").decode(),
+    }).replace("&", "&amp;")
+
+    ct = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Default Extension="rels" ContentType="{_REL_CT}"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        f'<Override PartName="/xl/workbook.xml" ContentType="{_WB_CT}"/>'
+        f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_WS_CT}"/>'
+        f'<Override PartName="/xl/worksheets/sheet2.xml" ContentType="{_WS_CT}"/>'
+        "</Types>"
+    )
+    wb = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<sheets>"
+        '<sheet name="Overzicht van de verwerkte feed" sheetId="1" r:id="rId1"/>'
+        '<sheet name="Sjabloon" sheetId="2" r:id="rId2"/>'
+        "</sheets></workbook>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="{_WS_REL}" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{_WS_REL}" Target="worksheets/sheet2.xml"/>'
+        "</Relationships>"
+    )
+    summary_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="4"><c r="E4"><v>2</v></c></row>'
+        '<row r="5"><c r="E5"><v>1</v></c></row>'
+        '<row r="6"><c r="E6"><v>0</v></c></row>'
+        '<row r="7"><c r="E7"><v>1</v></c></row>'
+        '<row r="8"><c r="E8"><v>1</v></c></row>'
+        '<row r="17">'
+        '<c r="B17" t="inlineStr"><is><t>#</t></is></c>'
+        '<c r="H17" t="inlineStr"><is><t>SKU</t></is></c>'
+        "</row>"
+        '<row r="18">'
+        '<c r="B18"><v>1</v></c>'
+        '<c r="C18" t="inlineStr"><is><t>100540</t></is></c>'
+        '<c r="D18" t="inlineStr"><is><t>WAARSCHUWING</t></is></c>'
+        '<c r="E18" t="inlineStr"><is><t>NL</t></is></c>'
+        '<c r="F18" t="inlineStr"><is><t>Doc rejected</t></is></c>'
+        '<c r="G18" t="inlineStr"><is><t>B7</t></is></c>'
+        '<c r="H18" t="inlineStr"><is><t>ITEM-XL</t></is></c>'
+        "</row>"
+        '<row r="19">'
+        '<c r="B19"><v>2</v></c>'
+        '<c r="C19" t="inlineStr"><is><t>8541</t></is></c>'
+        '<c r="D19" t="inlineStr"><is><t>FOUT</t></is></c>'
+        '<c r="E19" t="inlineStr"><is><t>NL</t></is></c>'
+        '<c r="F19" t="inlineStr"><is><t>EAN mismatch</t></is></c>'
+        '<c r="G19" t="inlineStr"><is><t>N8</t></is></c>'
+        '<c r="H19" t="inlineStr"><is><t>BAD-SKU</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    data_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        '<row r="4">'
+        '<c r="A4" t="inlineStr"><is><t>Submission Status</t></is></c>'
+        '<c r="B4" t="inlineStr"><is><t>Errors</t></is></c>'
+        '<c r="C4" t="inlineStr"><is><t>Suggestions</t></is></c>'
+        '<c r="D4" t="inlineStr"><is><t>SKU</t></is></c>'
+        "</row>"
+        '<row r="5">'
+        '<c r="A5" t="inlineStr"><is><t>::submission_status</t></is></c>'
+        '<c r="B5" t="inlineStr"><is><t>::number_of_attributes_with_errors</t></is></c>'
+        '<c r="C5" t="inlineStr"><is><t>::number_of_attributes_with_other_suggestions</t></is></c>'
+        '<c r="D5" t="inlineStr"><is><t>contribution_sku#1.value</t></is></c>'
+        "</row>"
+        '<row r="7">'
+        '<c r="A7" t="inlineStr"><is><t>Succes</t></is></c>'
+        '<c r="B7"><v>0</v></c><c r="C7"><v>1</v></c>'
+        '<c r="D7" t="inlineStr"><is><t>ITEM-XL</t></is></c>'
+        "</row>"
+        '<row r="8">'
+        '<c r="A8" t="inlineStr"><is><t>Incomplete</t></is></c>'
+        '<c r="B8"><v>1</v></c><c r="C8"><v>0</v></c>'
+        '<c r="D8" t="inlineStr"><is><t>BAD-SKU</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("xl/workbook.xml", wb)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels)
+        zf.writestr("xl/worksheets/sheet1.xml", summary_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", data_xml)
+    return path
+
+
+def test_parse_processing_summary_extracts_counts_statuses_and_findings(tmp_path: Path) -> None:
+    summary = _make_processing_summary(tmp_path / "nl-summary.xlsm")
+    rep = parse_processing_summary(summary)
+    assert rep.country == "NL"
+    assert rep.processed_count == 2
+    assert rep.succeeded_count == 1
+    assert rep.failed_count == 1
+    assert rep.warnings_count == 1
+    assert rep.has_errors is True
+    assert [(s.sku, s.status, s.error_count, s.suggestion_count) for s in rep.sku_statuses] == [
+        ("ITEM-XL", "Succes", 0, 1),
+        ("BAD-SKU", "Incomplete", 1, 0),
+    ]
+    assert [(f.code, f.severity, f.sku) for f in rep.findings] == [
+        ("100540", "warning", "ITEM-XL"),
+        ("8541", "error", "BAD-SKU"),
+    ]
+
+    plain_tpl = _make_feed256_template(tmp_path / "plain.xlsm")
+    with pytest.raises(ValueError, match="::submission_status"):
+        parse_processing_summary(plain_tpl)
+
+
+def test_catalog_merge_preserves_diverging_shared_keys_as_marketplace_overrides() -> None:
+    fr = Catalog(
+        name="demo",
+        items=[
+            ProductItem(
+                sku="ITEM-PARENT",
+                product_type="SANITARY_NAPKIN",
+                shared={"brand#1.value": "AcmeBrand", "variation_theme#1.name": "COLOR/SIZE"},
+                marketplaces={"FR": {"item_name#1.value": "FR Title"}},
+            ),
+        ],
+    )
+    nl = Catalog(
+        items=[
+            ProductItem(
+                sku="ITEM-PARENT",
+                product_type="SANITARY_NAPKIN",
+                shared={"brand#1.value": "AcmeBrand", "variation_theme#1.name": "SIZE"},
+                marketplaces={"NL": {"item_name#1.value": "NL Title"}},
+            ),
+        ],
+    )
+    divergences = fr.merge_from(nl)
+    assert len(divergences) == 1
+    assert (
+        fr.items[0].resolved_attributes("FR", record_action="partial_update")[
+            "variation_theme#1.name"
+        ]
+        == "COLOR/SIZE"
+    )
+    assert (
+        fr.items[0].resolved_attributes("NL", record_action="partial_update")[
+            "variation_theme#1.name"
+        ]
+        == "SIZE"
+    )
