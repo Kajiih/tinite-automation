@@ -101,8 +101,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
         f"failed={rep.failed_count}, warnings={rep.warnings_count}"
     )
     for st in rep.sku_statuses:
+        if st.product_id_value:
+            id_tag = f" [{st.product_id_type or 'ID'}={st.product_id_value}]"
+        elif st.product_id_type:
+            id_tag = f" [{st.product_id_type}]"
+        else:
+            id_tag = ""
         print(
-            f"  SKU {st.sku}: status={st.status!r} "
+            f"  SKU {st.sku}{id_tag}: status={st.status!r} "
             f"(errors={st.error_count}, suggestions={st.suggestion_count})"
         )
     if rep.findings:

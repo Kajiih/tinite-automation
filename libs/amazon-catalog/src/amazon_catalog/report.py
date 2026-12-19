@@ -10,9 +10,11 @@ from amazon_catalog.ooxml import list_sheets, read_shared_strings, read_sheet_ro
 from amazon_catalog.schema import load_template_schema
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from amazon_catalog.ooxml import SheetEntry
+    from amazon_catalog.schema import ColumnDef
 
 FindingSeverity = Literal["error", "warning"]
 
@@ -87,11 +89,15 @@ class SkuSubmissionStatus:
     status: str
     error_count: int
     suggestion_count: int
+    product_id_type: str = ""
+    product_id_value: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize SKU status to a JSON-ready dictionary."""
         return {
             "sku": self.sku,
+            "product_id_type": self.product_id_type,
+            "product_id_value": self.product_id_value,
             "status": self.status,
             "error_count": self.error_count,
             "suggestion_count": self.suggestion_count,
@@ -115,8 +121,13 @@ class ProcessingReport:
 
     @property
     def has_errors(self) -> bool:
-        """True if any SKU failed or any finding is an error."""
-        return self.failed_count > 0 or any(f.severity == "error" for f in self.findings)
+        """True if any SKU failed, succeeded with other errors, or has an error finding."""
+        return (
+            self.failed_count > 0
+            or self.succeeded_with_other_errors_count > 0
+            or any(s.error_count > 0 for s in self.sku_statuses)
+            or any(f.severity == "error" for f in self.findings)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report to a JSON-ready dictionary."""
@@ -148,7 +159,7 @@ def _classify_severity(raw_category: str) -> FindingSeverity:
     return "error"
 
 
-def _find_summary_sheet(sheets: list[SheetEntry]) -> SheetEntry | None:
+def _find_summary_sheet(sheets: Sequence[SheetEntry]) -> SheetEntry | None:
     for hint in _SUMMARY_SHEET_HINTS:
         for s in sheets:
             if hint in s.name.lower():
@@ -157,7 +168,7 @@ def _find_summary_sheet(sheets: list[SheetEntry]) -> SheetEntry | None:
 
 
 def _parse_summary_sheet(
-    rows: dict[int, dict[int, str]],
+    rows: Mapping[int, Mapping[int, str]],
 ) -> tuple[tuple[int, int, int, int, int], list[ProcessingFinding]]:
     counts = (
         _as_int(rows.get(_SUMMARY_ROW_PROCESSED, {}).get(5, "")),
@@ -204,14 +215,16 @@ def _parse_summary_sheet(
 
 def _parse_sku_statuses(
     path_name: str,
-    data_rows: dict[int, dict[int, str]],
+    data_rows: Mapping[int, Mapping[int, str]],
     data_row_start: int,
-    cols: dict[str, Any],
+    cols: Mapping[str, ColumnDef],
 ) -> list[SkuSubmissionStatus]:
     sku_col = cols.get("contribution_sku#1.value")
     status_col = cols.get("::submission_status")
     err_col = cols.get("::number_of_attributes_with_errors")
     sug_col = cols.get("::number_of_attributes_with_other_suggestions")
+    id_type_col = cols.get("amzn1.volt.ca.product_id_type")
+    id_val_col = cols.get("amzn1.volt.ca.product_id_value")
 
     if sku_col is None or status_col is None:
         msg = (
@@ -226,12 +239,21 @@ def _parse_sku_statuses(
         sku = rd.get(sku_col.index, "").strip()
         if not sku:
             continue
+        raw_id_type = rd.get(id_type_col.index, "").strip() if id_type_col is not None else ""
+        id_type = (
+            id_type_col.aliases.to_canonical(raw_id_type)
+            if id_type_col is not None and raw_id_type
+            else raw_id_type
+        )
+        id_val = rd.get(id_val_col.index, "").strip() if id_val_col is not None else ""
         statuses.append(
             SkuSubmissionStatus(
                 sku=sku,
                 status=rd.get(status_col.index, "").strip(),
                 error_count=_as_int(rd.get(err_col.index, "")) if err_col is not None else 0,
                 suggestion_count=_as_int(rd.get(sug_col.index, "")) if sug_col is not None else 0,
+                product_id_type=id_type,
+                product_id_value=id_val,
             ),
         )
     return statuses

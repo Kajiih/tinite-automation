@@ -10,10 +10,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 from amazon_catalog.catalog import Catalog, ProductItem
+from amazon_catalog.cli import main as cli_main
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
 from amazon_catalog.importer import import_workbook
 from amazon_catalog.ooxml import read_sheet_rows
-from amazon_catalog.report import parse_processing_summary
+from amazon_catalog.report import ProcessingReport, SkuSubmissionStatus, parse_processing_summary
 from amazon_catalog.schema import is_strictly_required, load_template_schema
 from amazon_catalog.validator import validate_rows
 
@@ -428,22 +429,30 @@ def _make_processing_summary(
         '<c r="B4" t="inlineStr"><is><t>Errors</t></is></c>'
         '<c r="C4" t="inlineStr"><is><t>Suggestions</t></is></c>'
         '<c r="D4" t="inlineStr"><is><t>SKU</t></is></c>'
+        '<c r="E4" t="inlineStr"><is><t>ID Type</t></is></c>'
+        '<c r="F4" t="inlineStr"><is><t>ID Value</t></is></c>'
         "</row>"
         '<row r="5">'
         '<c r="A5" t="inlineStr"><is><t>::submission_status</t></is></c>'
         '<c r="B5" t="inlineStr"><is><t>::number_of_attributes_with_errors</t></is></c>'
         '<c r="C5" t="inlineStr"><is><t>::number_of_attributes_with_other_suggestions</t></is></c>'
         '<c r="D5" t="inlineStr"><is><t>contribution_sku#1.value</t></is></c>'
+        '<c r="E5" t="inlineStr"><is><t>amzn1.volt.ca.product_id_type</t></is></c>'
+        '<c r="F5" t="inlineStr"><is><t>amzn1.volt.ca.product_id_value</t></is></c>'
         "</row>"
         '<row r="7">'
         '<c r="A7" t="inlineStr"><is><t>Succes</t></is></c>'
         '<c r="B7"><v>0</v></c><c r="C7"><v>1</v></c>'
         '<c r="D7" t="inlineStr"><is><t>ITEM-XL</t></is></c>'
+        '<c r="E7" t="inlineStr"><is><t>EAN</t></is></c>'
+        '<c r="F7" t="inlineStr"><is><t>1234567890123</t></is></c>'
         "</row>"
         '<row r="8">'
         '<c r="A8" t="inlineStr"><is><t>Incomplete</t></is></c>'
         '<c r="B8"><v>1</v></c><c r="C8"><v>0</v></c>'
         '<c r="D8" t="inlineStr"><is><t>BAD-SKU</t></is></c>'
+        '<c r="E8" t="inlineStr"><is><t>ASIN</t></is></c>'
+        '<c r="F8" t="inlineStr"><is><t>B000TEST01</t></is></c>'
         "</row>"
         "</sheetData></worksheet>"
     )
@@ -484,9 +493,12 @@ def test_parse_processing_summary_extracts_counts_statuses_and_findings(
     assert rep.failed_count == 1
     assert rep.warnings_count == 1
     assert rep.has_errors is True
-    assert [(s.sku, s.status, s.error_count, s.suggestion_count) for s in rep.sku_statuses] == [
-        ("ITEM-XL", "Succes", 0, 1),
-        ("BAD-SKU", "Incomplete", 1, 0),
+    assert [
+        (s.sku, s.product_id_type, s.product_id_value, s.status, s.error_count, s.suggestion_count)
+        for s in rep.sku_statuses
+    ] == [
+        ("ITEM-XL", "EAN", "1234567890123", "Succes", 0, 1),
+        ("BAD-SKU", "ASIN", "B000TEST01", "Incomplete", 1, 0),
     ]
     assert [(f.code, f.severity, f.sku) for f in rep.findings] == [
         ("100540", "warning", "ITEM-XL"),
@@ -663,3 +675,104 @@ def test_validator_enforces_text_hygiene_parent_offers_and_keywords(tmp_path: Pa
         ),
         ("BAD-PARENT", "error", "PARENT_HAS_OFFER_FIELD", "fulfillment_availability#1.quantity"),
     }
+
+
+def test_report_canonicalizes_product_ids_handles_other_errors_and_cli_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    aliases = [
+        {
+            "attribute": "amzn1.volt.ca.product_id_type",
+            "aliases": {"EAN": "ean", "ASIN": "asin", "GTIN-vrijgesteld": "exempt"},
+        },
+    ]
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-19T20:00:00Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "isProcessingSummary": "true",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"SANITARY_NAPKIN").decode(),
+        "attributeSettings": base64.b64encode(json.dumps(aliases).encode()).decode(),
+    }).replace("&", "&amp;")
+
+    data_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        '<row r="4">'
+        '<c r="A4" t="inlineStr"><is><t>Status</t></is></c>'
+        '<c r="B4" t="inlineStr"><is><t>Errors</t></is></c>'
+        '<c r="C4" t="inlineStr"><is><t>SKU</t></is></c>'
+        '<c r="D4" t="inlineStr"><is><t>ID Type</t></is></c>'
+        '<c r="E4" t="inlineStr"><is><t>ID Value</t></is></c>'
+        "</row>"
+        '<row r="5">'
+        '<c r="A5" t="inlineStr"><is><t>::submission_status</t></is></c>'
+        '<c r="B5" t="inlineStr"><is><t>::number_of_attributes_with_errors</t></is></c>'
+        '<c r="C5" t="inlineStr"><is><t>contribution_sku#1.value</t></is></c>'
+        '<c r="D5" t="inlineStr"><is><t>amzn1.volt.ca.product_id_type</t></is></c>'
+        '<c r="E5" t="inlineStr"><is><t>amzn1.volt.ca.product_id_value</t></is></c>'
+        "</row>"
+        '<row r="7">'
+        '<c r="A7" t="inlineStr"><is><t>Succes</t></is></c>'
+        '<c r="B7"><v>0</v></c>'
+        '<c r="C7" t="inlineStr"><is><t>EXEMPT-SKU</t></is></c>'
+        '<c r="D7" t="inlineStr"><is><t>GTIN-vrijgesteld</t></is></c>'
+        "</row>"
+        '<row r="8">'
+        '<c r="A8" t="inlineStr"><is><t>Succes (ander fout)</t></is></c>'
+        '<c r="B8"><v>1</v></c>'
+        '<c r="C8" t="inlineStr"><is><t>ERR-SKU</t></is></c>'
+        '<c r="D8" t="inlineStr"><is><t>ASIN</t></is></c>'
+        '<c r="E8" t="inlineStr"><is><t>B000TEST99</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    summary_path = tmp_path / "canonical-summary.xlsm"
+    with zipfile.ZipFile(summary_path, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", data_xml)
+
+    rep = parse_processing_summary(summary_path)
+    assert rep.has_errors is True
+    assert [(s.sku, s.product_id_type, s.product_id_value) for s in rep.sku_statuses] == [
+        ("EXEMPT-SKU", "exempt", ""),
+        ("ERR-SKU", "asin", "B000TEST99"),
+    ]
+
+    # Verify CLI --json exit code and structured schema
+    rc_json = cli_main(["report", "--json", str(summary_path)])
+    assert rc_json == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sku_statuses"][0]["product_id_type"] == "exempt"
+    assert payload["sku_statuses"][1]["product_id_value"] == "B000TEST99"
+
+    # Verify CLI human output includes both [exempt] and [asin=B000TEST99]
+    rc_txt = cli_main(["report", str(summary_path)])
+    assert rc_txt == 1
+    txt_out = capsys.readouterr().out
+    assert "EXEMPT-SKU [exempt]" in txt_out
+    assert "ERR-SKU [asin=B000TEST99]" in txt_out
+
+    # Verify has_errors triggers on succeeded_with_other_errors_count even without findings
+    other_err_rep = ProcessingReport(
+        path=summary_path,
+        country="BE",
+        timestamp="",
+        processed_count=1,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(SkuSubmissionStatus("S1", "SUCCÈS", 0, 0),),
+        findings=(),
+    )
+    assert other_err_rep.has_errors is True
