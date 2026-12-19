@@ -216,6 +216,17 @@ def _check_schema_and_hygiene(
                 sample = list(col_def.aliases.canonical_to_localized.keys())[:8]
                 msg = f"Value {val!r} is invalid for {ckey!r} (sample valid: {sample})."
                 issues.append(ValidationIssue("error", "INVALID_ENUM_VALUE", sku, ckey, msg))
+        elif (
+            ckey.startswith("recommended_browse_nodes#")
+            and col_def.aliases.canonical_to_localized
+            and col_def.aliases.to_localized(str(val)) is None
+        ):
+            valid_nodes = list(col_def.aliases.canonical_to_localized.keys())[:5]
+            msg = (
+                f"Browse node {val!r} is not listed in {schema.country} template "
+                f"(template nodes: {valid_nodes}; check for cross-marketplace paste)."
+            )
+            issues.append(ValidationIssue("warning", "BROWSE_NODE_NOT_IN_TEMPLATE", sku, ckey, msg))
 
     mfr = str(row.get("manufacturer#1.value", "")).strip()
     if mfr and _DIGITS_ONLY_RE.match(mfr):

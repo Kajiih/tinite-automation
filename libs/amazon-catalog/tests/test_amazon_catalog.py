@@ -90,6 +90,10 @@ def _make_feed256_template(path: Path) -> Path:
             ),
             "aliases": {"Aanbieding verwijderen": "amzn1.volt.cv.delete_ump_variant"},
         },
+        {
+            "attribute": f"recommended_browse_nodes[{mkt}]#1.value",
+            "aliases": {"Health > Towels (16451584031)": "16451584031"},
+        },
     ]
     qs = urllib.parse.urlencode({
         "feedType": "256",
@@ -124,6 +128,7 @@ def _make_feed256_template(path: Path) -> Path:
             "Prijs",
             f"purchasable_offer[{mkt}][audience=ALL]#1.our_price#1.schedule#1.value_with_tax",
         ),
+        ("R", "Browse Node", f"recommended_browse_nodes[{mkt}]#1.value"),
     ]
     r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
     r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
@@ -135,14 +140,16 @@ def _make_feed256_template(path: Path) -> Path:
     open_dv = (
         '<dataValidation type="list" showInputMessage="1" sqref="Q7:Q100">'
         '<formula1>"Aanbieding verwijderen"</formula1></dataValidation>'
+        '<dataValidation type="list" showInputMessage="1" sqref="R7:R100">'
+        '<formula1>"Health &gt; Towels (16451584031)"</formula1></dataValidation>'
     )
-    dv = f'<dataValidations count="8">{strict_dvs}{open_dv}</dataValidations>'
+    dv = f'<dataValidations count="9">{strict_dvs}{open_dv}</dataValidations>'
     qs_esc = qs.replace("&", "&amp;")
     r1 = f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs_esc}</t></is></c></row>'
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        '<dimension ref="A1:Q6"/>'
+        '<dimension ref="A1:R6"/>'
         "<sheetData>"
         f"{r1}"
         f'<row r="4">{r4}</row>'
@@ -221,7 +228,7 @@ def test_compile_preserves_ooxml_and_localizes_via_row1_aliases(tmp_path: Path) 
     with zipfile.ZipFile(out, "r") as zf:
         assert "macroEnabled" in zf.read("[Content_Types].xml").decode()
         sheet_raw = zf.read("xl/worksheets/sheet1.xml").decode()
-        assert '<dataValidations count="8">' in sheet_raw
+        assert '<dataValidations count="9">' in sheet_raw
         rows = read_sheet_rows(zf, "xl/worksheets/sheet1.xml")
 
     assert rows[7][3] == "Bewerken (gedeeltelijke update)"
@@ -262,6 +269,7 @@ def test_validator_blocks_catalog_breaking_errors_and_warns_on_hygiene(tmp_path:
             "item_package_weight#1.value": 15,
             "item_package_weight#1.unit": "grams",
             "purchasable_offer[audience=ALL]#1.our_price#1.schedule#1.value_with_tax": 39.99,
+            "recommended_browse_nodes#1.value": "64808031",
         },
         {
             "contribution_sku#1.value": "ITEM-PARENT",
@@ -281,6 +289,7 @@ def test_validator_blocks_catalog_breaking_errors_and_warns_on_hygiene(tmp_path:
     assert enum_attrs == {"variation_theme#1.name"}
     assert ("warning", "NUMERIC_MANUFACTURER") in codes
     assert ("warning", "PACKAGE_LIGHTER_THAN_ITEM") in codes
+    assert ("warning", "BROWSE_NODE_NOT_IN_TEMPLATE") in codes
 
     bad_cat = Catalog(
         items=[
@@ -321,6 +330,7 @@ def test_diff_reports_unmapped_attributes(tmp_path: Path) -> None:
         ("Voorwaardelijk vereist", False),
         ("Requis à titre conditionnel", False),
         ("Conditionally Required", False),
+        ("Obbligatorio a determinate condizioni", False),
         ("Optioneel", False),
         ("", False),
     ],

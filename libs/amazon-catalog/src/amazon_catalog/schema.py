@@ -103,6 +103,7 @@ _CONDITIONAL_TOKENS = (
     "bedingt",
     "condicional",
     "condizionat",
+    "condizioni",
     "warunkowo",
     "villkor",
 )
