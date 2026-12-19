@@ -40,6 +40,8 @@ _WARNING_TOKENS = (
     "avertissement",
     "warnung",
     "avviso",
+    "avvertenza",
+    "attenzione",
     "advertencia",
     "ostrzeżenie",
     "varning",

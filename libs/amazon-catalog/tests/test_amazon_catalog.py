@@ -461,6 +461,7 @@ def _make_processing_summary(
         ("Overzicht van de verwerkte feed", "WAARSCHUWING", "FOUT"),
         ("Sammanfattning av flödesbearbet", "VARNING", "FEL"),
         ("Podsumowanie przetwarzania kana", "OSTRZEŻENIE", "BŁĄD"),
+        ("Riepilogo elaborazione feed", "ATTENZIONE", "ERRORE"),
     ],
 )
 def test_parse_processing_summary_extracts_counts_statuses_and_findings(
