@@ -776,3 +776,93 @@ def test_report_canonicalizes_product_ids_handles_other_errors_and_cli_json(
         findings=(),
     )
     assert other_err_rep.has_errors is True
+
+
+def test_feed256_import_schema_driven_localization_and_booleans(tmp_path: Path) -> None:
+    """Language-scoped attrs localize automatically (except brand/manufacturer), booleans coerce."""
+    mkt = "marketplace_id=A13V1IB3VIYZZH"
+    aliases = [
+        {
+            "attribute": f"batteries_included[{mkt}]#1.value",
+            "aliases": {"Oui": "true", "Non": "false"},
+        },
+        {
+            "attribute": f"ec_medical_device_sales_channel[{mkt}]#1.value",
+            "aliases": {"Exempté": "exempt"},
+        },
+    ]
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-11-02T16:15:02Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A13V1IB3VIYZZH",
+        "contentLanguageTag": "fr_FR",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"MENSTRUAL_CUP").decode(),
+        "attributeSettings": base64.b64encode(json.dumps(aliases).encode()).decode(),
+    }).replace("&", "&amp;")
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Type", "product_type#1.value"),
+        ("C", "Marque", f"brand[{mkt}][language_tag=fr_FR]#1.value"),
+        ("D", "Fabricant", f"manufacturer[{mkt}][language_tag=fr_FR]#1.value"),
+        ("E", "Mot-clé 2", f"generic_keyword[{mkt}][language_tag=fr_FR]#2.value"),
+        ("F", "Taille pack", f"package_size_name[{mkt}][language_tag=fr_FR]#1.value"),
+        (
+            "G",
+            "Notice",
+            f"compliance_media[{mkt}][content_language=fr_FR][content_type=instructions_for_use]#1.source_location",
+        ),
+        ("H", "Piles incluses", f"batteries_included[{mkt}]#1.value"),
+        ("I", "MDR", f"ec_medical_device_sales_channel[{mkt}]#1.value"),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    r7_vals = [
+        ("A", "CUP-S"),
+        ("B", "MENSTRUAL_CUP"),
+        ("C", "AcmeBrand"),
+        ("D", "AcmeBrand"),
+        ("E", "coupelle"),
+        ("F", "Petit"),
+        ("G", "https://cdn.example.com/guide-fr.pdf"),
+        ("H", "Non"),
+        ("I", "Exempté"),
+    ]
+    r7 = "".join(f'<c r="{c}7" t="inlineStr"><is><t>{v}</t></is></c>' for c, v in r7_vals)
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        f'<row r="4">{r4}</row>'
+        f'<row r="5">{r5}</row>'
+        f'<row r="7">{r7}</row>'
+        "</sheetData></worksheet>"
+    )
+    wb_path = tmp_path / "cup_fr.xlsm"
+    with zipfile.ZipFile(wb_path, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    res = import_workbook(wb_path)
+    item = res.catalog.items[0]
+    assert item.shared["brand#1.value"] == "AcmeBrand"
+    assert item.shared["manufacturer#1.value"] == "AcmeBrand"
+    assert item.shared["batteries_included#1.value"] is False
+    assert item.shared["ec_medical_device_sales_channel#1.value"] == "exempt"
+    assert "generic_keyword#2.value" not in item.shared
+    assert "package_size_name#1.value" not in item.shared
+
+    fr = item.marketplaces["FR"]
+    assert fr["generic_keyword#2.value"] == "coupelle"
+    assert fr["package_size_name#1.value"] == "Petit"
+    assert (
+        fr["compliance_media[content_type=instructions_for_use]#1.source_location"]
+        == "https://cdn.example.com/guide-fr.pdf"
+    )
+    assert "brand#1.value" not in fr
+    assert "manufacturer#1.value" not in fr

@@ -134,6 +134,17 @@ class ColumnDef:
         """True if this column is unconditionally required in the target marketplace."""
         return is_strictly_required(self.required)
 
+    @property
+    def is_language_scoped(self) -> bool:
+        """True if Row-5 raw_attr carries a language_tag or content_language qualifier."""
+        return "[language_tag=" in self.raw_attr or "[content_language=" in self.raw_attr
+
+    @property
+    def is_boolean_alias(self) -> bool:
+        """True if Row-1 canonical aliases are strictly boolean ('true' / 'false')."""
+        keys = self.aliases.canonical_to_localized.keys()
+        return bool(keys) and keys <= {"true", "false"}
+
 
 @dataclass(frozen=True)
 class TemplateSchema:

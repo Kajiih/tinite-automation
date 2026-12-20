@@ -6,7 +6,12 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from amazon_catalog.catalog import LOCALIZED_KEYS, Catalog, ProductItem
+from amazon_catalog.catalog import (
+    LOCALIZED_KEYS,
+    SHARED_DESPITE_LANGUAGE_TAG,
+    Catalog,
+    ProductItem,
+)
 from amazon_catalog.ooxml import read_shared_strings, read_sheet_rows
 from amazon_catalog.schema import load_template_schema
 
@@ -253,9 +258,14 @@ class ImportResult:
     unmapped_columns: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _coerce_scalar(canonical_key: str, raw_val: str) -> ScalarValue:
+def _coerce_scalar(
+    canonical_key: str,
+    raw_val: str,
+    *,
+    is_boolean: bool = False,
+) -> ScalarValue:
     val = raw_val.strip()
-    if canonical_key in _BOOLEAN_KEYS:
+    if is_boolean or canonical_key in _BOOLEAN_KEYS:
         low = val.lower()
         if low in _BOOL_MAP:
             return _BOOL_MAP[low]
@@ -285,7 +295,11 @@ def _parse_feed256_row(raw_row: dict[int, str], schema: TemplateSchema) -> dict[
         if col_def is None or col_def.canonical_key == "::record_action":
             continue
         deloc = col_def.aliases.to_canonical(raw_val)
-        out[col_def.canonical_key] = _coerce_scalar(col_def.canonical_key, deloc)
+        out[col_def.canonical_key] = _coerce_scalar(
+            col_def.canonical_key,
+            deloc,
+            is_boolean=col_def.is_boolean_alias,
+        )
     return out
 
 
@@ -328,7 +342,13 @@ def _row_to_item(
     shared: dict[str, ScalarValue] = {}
     localized: dict[str, ScalarValue] = {}
     for k, v in canonical_row.items():
-        if k in LOCALIZED_KEYS:
+        col_def = schema.columns_by_canonical.get(k)
+        is_schema_localized = (
+            col_def is not None
+            and col_def.is_language_scoped
+            and k not in SHARED_DESPITE_LANGUAGE_TAG
+        )
+        if k in LOCALIZED_KEYS or is_schema_localized:
             localized[k] = v
         else:
             shared[k] = v

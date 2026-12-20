@@ -25,6 +25,10 @@ LOCALIZED_KEYS: frozenset[str] = frozenset({
     "bullet_point#4.value",
     "bullet_point#5.value",
     "generic_keyword#1.value",
+    "generic_keyword#2.value",
+    "generic_keyword#3.value",
+    "generic_keyword#4.value",
+    "generic_keyword#5.value",
     "material#1.value",
     "color#1.value",
     "size#1.value",
@@ -38,6 +42,12 @@ LOCALIZED_KEYS: frozenset[str] = frozenset({
     "list_price#1.value_with_tax",
     "product_tax_code#1.value",
     "compliance_media[content_type=user_manual]#1.source_location",
+})
+
+# Attributes that carry `[language_tag=...]` in feedType=256 Row 5 yet remain brand-wide constants.
+SHARED_DESPITE_LANGUAGE_TAG: frozenset[str] = frozenset({
+    "brand#1.value",
+    "manufacturer#1.value",
 })
 
 
