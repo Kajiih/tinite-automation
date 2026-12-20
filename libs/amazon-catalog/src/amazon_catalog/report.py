@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,6 +24,7 @@ _SUMMARY_SHEET_HINTS = (
     "processing summary",
     "traitement du flux",
     "feed-verarbeitung",
+    "feedverarbe",
     "elaborazione",
     "procesamiento",
     "podsumowanie",
@@ -36,17 +38,10 @@ _SUMMARY_SHEET_HINTS = (
     "resume",
 )
 
-_WARNING_TOKENS = (
-    "warning",
-    "waarschuwing",
-    "avertissement",
-    "warnung",
-    "avviso",
-    "avvertenza",
-    "attenzione",
-    "advertencia",
-    "ostrzeżenie",
-    "varning",
+_WARNING_TOKEN_RE = re.compile(
+    r"\b(?:warning|waarschuwing|avertissement|warnung|achtung|"
+    r"avviso|avvertenza|attenzione|advertencia|ostrzeżenie|varning)\b",
+    re.IGNORECASE,
 )
 
 _SUMMARY_ROW_PROCESSED = 4
@@ -153,8 +148,7 @@ def _as_int(raw: str, default: int = 0) -> int:
 
 
 def _classify_severity(raw_category: str) -> FindingSeverity:
-    low = raw_category.strip().lower()
-    if any(tok in low for tok in _WARNING_TOKENS):
+    if _WARNING_TOKEN_RE.search(raw_category):
         return "warning"
     return "error"
 

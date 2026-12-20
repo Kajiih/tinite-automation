@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -33,6 +34,13 @@ _MAX_TITLE_MODULAR = 75
 _MAX_HIGHLIGHT = 125
 _MAX_BACKEND_KEYWORD_BYTES = 249
 _MIN_TLD_LEN = 2
+# Bare measurement without a size token: multi-letter units (case-insensitive) or lowercase
+# single-letter units (`g`, `l`, `m`) so apparel/baby sizes like `2L`, `3M`, `12M` never match.
+_BARE_MEASURE_SIZE_RE = re.compile(
+    r"^\d+(?:[.,]\d+)?(?:\s*(?:[mM][lL]|[cC][lL]|[gG][rR]|[kK][gG]|[mM][gG]|"
+    r"[oO][zZ]|[fF][lL]\.?\s*[oO][zZ]|[mM][mM]|[cC][mM]|[iI][nN]|g)|\s+[lm])$",
+)
+_GTIN_ID_TYPES = frozenset({"EAN", "GTIN", "UPC"})
 
 _PARENT_FORBIDDEN_OFFER_PREFIXES = (
     "condition_type#",
@@ -62,6 +70,11 @@ class ValidationIssue:
     sku: str
     attribute: str
     message: str
+
+
+def _has_value(row: dict[str, ScalarValue], key: str) -> bool:
+    val = row.get(key)
+    return val is not None and not isinstance(val, bool) and bool(str(val).strip())
 
 
 def _as_float(val: ScalarValue | None) -> float | None:
@@ -294,10 +307,13 @@ def _check_schema_and_hygiene(
 
     item_w = _as_float(row.get("item_weight#1.value"))
     pkg_w = _as_float(row.get("item_package_weight#1.value"))
+    item_unit = str(row.get("item_weight#1.unit", "")).strip()
+    pkg_unit = str(row.get("item_package_weight#1.unit", "")).strip()
     if (
         item_w is not None
         and pkg_w is not None
-        and row.get("item_weight#1.unit") == row.get("item_package_weight#1.unit")
+        and item_unit
+        and item_unit == pkg_unit
         and pkg_w < item_w
     ):
         issues.append(
@@ -310,9 +326,116 @@ def _check_schema_and_hygiene(
             ),
         )
 
-    action = str(row.get("::record_action", "")).strip()
+    return issues
+
+
+def _check_weight_pair(
+    sku: str,
+    row: dict[str, ScalarValue],
+    *,
+    val_key: str,
+    unit_key: str,
+    incomplete_code: str,
+) -> tuple[bool, bool, list[ValidationIssue]]:
+    issues: list[ValidationIssue] = []
+    raw_val = row.get(val_key)
+    has_val_present = raw_val is not None and bool(str(raw_val).strip())
+    has_unit = _has_value(row, unit_key)
+    if has_val_present:
+        num = _as_float(raw_val)
+        if num is None or not math.isfinite(num) or num <= 0:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "INVALID_WEIGHT",
+                    sku,
+                    val_key,
+                    f"Weight {raw_val!r} must be a positive finite number.",
+                ),
+            )
+            return True, has_unit, issues
+    if has_val_present != has_unit:
+        missing_key = unit_key if has_val_present else val_key
+        issues.append(
+            ValidationIssue(
+                "error",
+                incomplete_code,
+                sku,
+                missing_key,
+                f"{val_key.split('#', maxsplit=1)[0]} requires both value and unit (Amazon 90220).",
+            ),
+        )
+    return has_val_present, has_unit, issues
+
+
+def _check_package_weight_and_full_update(
+    sku: str,
+    row: dict[str, ScalarValue],
+    schema: TemplateSchema,
+) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
     parentage = str(row.get("parentage_level#1.value", "")).strip().lower()
-    if action == "full_update" and parentage != "parent" and len(row) < _MIN_FULL_UPDATE_COLS:
+    if parentage == "parent":
+        return issues
+
+    _, _, iw_issues = _check_weight_pair(
+        sku,
+        row,
+        val_key="item_weight#1.value",
+        unit_key="item_weight#1.unit",
+        incomplete_code="INCOMPLETE_ITEM_WEIGHT",
+    )
+    issues.extend(iw_issues)
+    has_pw_val, has_pw_unit, pw_issues = _check_weight_pair(
+        sku,
+        row,
+        val_key="item_package_weight#1.value",
+        unit_key="item_package_weight#1.unit",
+        incomplete_code="INCOMPLETE_PACKAGE_WEIGHT",
+    )
+    issues.extend(pw_issues)
+
+    if str(row.get("::record_action", "")).strip().lower() != "full_update":
+        return issues
+
+    fch = str(row.get("fulfillment_availability#1.fulfillment_channel_code", "")).strip()
+    if (
+        not has_pw_val
+        and not has_pw_unit
+        and fch.startswith("AMAZON_")
+        and "item_package_weight#1.value" in schema.columns_by_canonical
+        and "item_package_weight#1.unit" in schema.columns_by_canonical
+    ):
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "FBA_MISSING_PACKAGE_WEIGHT",
+                sku,
+                "item_package_weight#1.value",
+                "FBA full_update without item_package_weight (value + unit) often fails "
+                "with Amazon 90220.",
+            ),
+        )
+
+    id_type = str(row.get("amzn1.volt.ca.product_id_type", "")).strip().upper()
+    if (
+        id_type in _GTIN_ID_TYPES
+        and _has_value(row, "amzn1.volt.ca.product_id_value")
+        and "part_number#1.value" in schema.columns_by_canonical
+        and not _has_value(row, "part_number#1.value")
+    ):
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "FULL_UPDATE_MISSING_PART_NUMBER",
+                sku,
+                "part_number#1.value",
+                "New GTIN/EAN listing via full_update without part_number#1.value may "
+                "fail with Amazon 8560 under Brand Registry.",
+            ),
+        )
+
+    if len(row) < _MIN_FULL_UPDATE_COLS:
         msg = f"full_update has only {len(row)} columns; verify no catalog fields will be wiped."
         issues.append(ValidationIssue("warning", "SPARSE_FULL_UPDATE", sku, "::record_action", msg))
     return issues
@@ -441,6 +564,85 @@ def _check_text_and_compliance(
     return issues
 
 
+def _canonical_theme_parts(theme: str) -> tuple[str, ...]:
+    parts = [p.strip().upper().removesuffix("_NAME") for p in theme.split("/") if p.strip()]
+    return tuple(sorted(set(parts)))
+
+
+def _variation_key_for_theme(
+    canon_parts: tuple[str, ...],
+    row: dict[str, ScalarValue],
+) -> tuple[str, tuple[str, ...]] | None:
+    def _norm(key: str) -> str:
+        val = row.get(key)
+        if val is None or isinstance(val, bool):
+            return ""
+        return " ".join(str(val).strip().lower().split())
+
+    if canon_parts == ("SIZE",):
+        sz = _norm("size#1.value")
+        return ("size#1.value", (sz,)) if sz else None
+    if canon_parts == ("COLOR",):
+        col = _norm("color#1.value")
+        return ("color#1.value", (col,)) if col else None
+    if canon_parts == ("COLOR", "SIZE"):
+        col, sz = _norm("color#1.value"), _norm("size#1.value")
+        return ("size#1.value", (col, sz)) if (col and sz) else None
+    return None
+
+
+def _check_variation_siblings(resolved_rows: list[dict[str, ScalarValue]]) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    seen_keys: dict[tuple[str, tuple[str, ...]], dict[tuple[str, ...], str]] = {}
+
+    for row in resolved_rows:
+        parentage = str(row.get("parentage_level#1.value", "")).strip().lower()
+        if parentage != "child":
+            continue
+        sku = str(row.get("contribution_sku#1.value", "")).strip()
+        parent_sku = str(row.get("child_parent_sku_relationship#1.parent_sku", "")).strip()
+        theme = str(row.get("variation_theme#1.name", "")).strip().upper()
+        if not sku or not parent_sku or not theme:
+            continue
+
+        canon_parts = _canonical_theme_parts(theme)
+        if "SIZE" in canon_parts:
+            raw_size = row.get("size#1.value")
+            if isinstance(raw_size, str) and _BARE_MEASURE_SIZE_RE.match(raw_size.strip()):
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        "BARE_MEASURE_IN_SIZE",
+                        sku,
+                        "size#1.value",
+                        f"Size {raw_size!r} is a bare measurement without a standard size label "
+                        "(e.g. 'S', 'M', 'L'); Amazon's size normalizer may collapse sibling "
+                        "variations (8801).",
+                    ),
+                )
+
+        vkey_info = _variation_key_for_theme(canon_parts, row)
+        if vkey_info is None:
+            continue
+        attr_name, vkey = vkey_info
+        group = seen_keys.setdefault((parent_sku, canon_parts), {})
+        existing = group.get(vkey)
+        if existing is not None and existing != sku:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "DUPLICATE_VARIATION_ATTRIBUTES",
+                    sku,
+                    attr_name,
+                    f"Child {sku!r} duplicates variation attributes {vkey!r} of sibling "
+                    f"{existing!r} under parent {parent_sku!r} (Amazon 8801).",
+                ),
+            )
+        else:
+            group.setdefault(vkey, sku)
+    return issues
+
+
 def validate_rows(
     resolved_rows: list[dict[str, ScalarValue]],
     schema: TemplateSchema,
@@ -478,6 +680,8 @@ def validate_rows(
         issues.extend(_check_variation(sku, row, parent_themes))
         issues.extend(_check_fulfillment_and_id(sku, row))
         issues.extend(_check_schema_and_hygiene(sku, row, schema))
+        issues.extend(_check_package_weight_and_full_update(sku, row, schema))
         issues.extend(_check_text_and_compliance(sku, row, schema))
 
+    issues.extend(_check_variation_siblings(resolved_rows))
     return issues

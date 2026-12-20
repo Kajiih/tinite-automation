@@ -472,6 +472,8 @@ def _make_processing_summary(
         ("Sammanfattning av flödesbearbet", "VARNING", "FEL"),
         ("Podsumowanie przetwarzania kana", "OSTRZEŻENIE", "BŁĄD"),
         ("Riepilogo elaborazione feed", "ATTENZIONE", "ERRORE"),
+        ("Feedverarbeitung", "ACHTUNG", "FEHLER"),
+        ("Zusammenfassung der Feedverarbe", "ACHTUNG", "NICHTBEACHTUNG"),
     ],
 )
 def test_parse_processing_summary_extracts_counts_statuses_and_findings(
@@ -866,3 +868,217 @@ def test_feed256_import_schema_driven_localization_and_booleans(tmp_path: Path) 
     )
     assert "brand#1.value" not in fr
     assert "manufacturer#1.value" not in fr
+
+
+def test_validator_full_update_and_variation_sibling_checks(tmp_path: Path) -> None:
+    """Verify weight validation, full_update FBA/part_number warnings, and 8801 sibling checks."""
+    mkt = "marketplace_id=A1805IZSGTT6HS"
+    aliases = [
+        {
+            "attribute": f"parentage_level[{mkt}]#1.value",
+            "aliases": {"Ouder": "parent", "Kind": "child"},
+        },
+        {
+            "attribute": "variation_theme#1.name",
+            "aliases": {"MAAT": "SIZE", "KLEUR/MAAT": "COLOR/SIZE", "MAAT/KLEUR": "SIZE/COLOR"},
+        },
+        {
+            "attribute": "fulfillment_availability#1.fulfillment_channel_code",
+            "aliases": {"FBA": "AMAZON_EU"},
+        },
+        {"attribute": f"item_weight[{mkt}]#1.unit", "aliases": {"Gram": "grams"}},
+        {"attribute": f"item_package_weight[{mkt}]#1.unit", "aliases": {"Gram": "grams"}},
+    ]
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-20T10:00:00Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"TEST_PRODUCT").decode(),
+        "attributeSettings": base64.b64encode(json.dumps(aliases).encode()).decode(),
+    }).replace("&", "&amp;")
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Type", "product_type#1.value"),
+        ("C", "Action", "::record_action"),
+        ("D", "Parentage", f"parentage_level[{mkt}]#1.value"),
+        ("E", "Parent", f"child_parent_sku_relationship[{mkt}]#1.parent_sku"),
+        ("F", "Theme", "variation_theme#1.name"),
+        ("G", "ID Type", "amzn1.volt.ca.product_id_type"),
+        ("H", "ID Val", "amzn1.volt.ca.product_id_value"),
+        ("I", "Part No", f"part_number[{mkt}]#1.value"),
+        ("J", "FBA", "fulfillment_availability#1.fulfillment_channel_code"),
+        ("K", "Item Weight", f"item_weight[{mkt}]#1.value"),
+        ("L", "Item Unit", f"item_weight[{mkt}]#1.unit"),
+        ("M", "Pkg Weight", f"item_package_weight[{mkt}]#1.value"),
+        ("N", "Pkg Unit", f"item_package_weight[{mkt}]#1.unit"),
+        ("O", "Size", f"size[{mkt}][language_tag=nl_NL]#1.value"),
+        ("P", "Color", f"color[{mkt}][language_tag=nl_NL]#1.value"),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        f'<row r="4">{r4}</row>'
+        f'<row r="5">{r5}</row>'
+        "</sheetData></worksheet>"
+    )
+    tpl = tmp_path / "test_nl.xlsm"
+    with zipfile.ZipFile(tpl, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    schema = load_template_schema(tpl)
+
+    rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "PARENT-A",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "SIZE",
+        },
+        {
+            # Missing package weight & part_number + bare measurement size
+            "contribution_sku#1.value": "CHILD-S",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-A",
+            "variation_theme#1.name": "SIZE",
+            "amzn1.volt.ca.product_id_type": "ean",
+            "amzn1.volt.ca.product_id_value": "1234567890123",
+            "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+            "size#1.value": "16ml",
+        },
+        {
+            # Incomplete package weight (value without unit) + collides with CHILD-S normalized size
+            "contribution_sku#1.value": "CHILD-S-DUP",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-A",
+            "variation_theme#1.name": "SIZE",
+            "amzn1.volt.ca.product_id_type": "ean",
+            "amzn1.volt.ca.product_id_value": "1234567890124",
+            "part_number#1.value": "PN-1",
+            "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+            "item_package_weight#1.value": 50,
+            "size#1.value": " 16ML ",
+        },
+        {
+            # Clean child with baby/apparel-safe sizes ("6M", "2L") and non-GTIN/non-FBA checks
+            "contribution_sku#1.value": "CHILD-CLEAN",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-A",
+            "variation_theme#1.name": "SIZE",
+            "amzn1.volt.ca.product_id_type": "asin",
+            "amzn1.volt.ca.product_id_value": "B000TEST01",
+            "size#1.value": "6M",
+        },
+        {
+            # Invalid zero package weight + incomplete item weight (unit without value) + 2L safe
+            "contribution_sku#1.value": "CHILD-BAD-W",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-A",
+            "variation_theme#1.name": "SIZE",
+            "item_weight#1.unit": "grams",
+            "item_package_weight#1.value": 0,
+            "item_package_weight#1.unit": "grams",
+            "size#1.value": "2L",
+        },
+        {
+            # Different parent with same size "16ml" must NOT collide across parents
+            "contribution_sku#1.value": "PARENT-B",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "COLOR/SIZE",
+        },
+        {
+            "contribution_sku#1.value": "CHILD-B1",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-B",
+            "variation_theme#1.name": "COLOR/SIZE",
+            "color#1.value": "Red",
+            "size#1.value": "M (24 ml)",
+        },
+        {
+            # Reversed theme SIZE/COLOR with same (color, size) under PARENT-B must collide
+            "contribution_sku#1.value": "CHILD-B2",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "full_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-B",
+            "variation_theme#1.name": "SIZE/COLOR",
+            "color#1.value": " red ",
+            "size#1.value": "m (24 ml)",
+        },
+    ]
+
+    issues = validate_rows(rows, schema)
+    by_sku_code = {(i.sku, i.severity, i.code) for i in issues}
+    assert ("CHILD-S", "warning", "FBA_MISSING_PACKAGE_WEIGHT") in by_sku_code
+    assert ("CHILD-S", "warning", "FULL_UPDATE_MISSING_PART_NUMBER") in by_sku_code
+    assert ("CHILD-S", "warning", "BARE_MEASURE_IN_SIZE") in by_sku_code
+    assert ("CHILD-S-DUP", "error", "INCOMPLETE_PACKAGE_WEIGHT") in by_sku_code
+    assert ("CHILD-S-DUP", "error", "DUPLICATE_VARIATION_ATTRIBUTES") in by_sku_code
+    assert ("CHILD-BAD-W", "error", "INVALID_WEIGHT") in by_sku_code
+    assert ("CHILD-BAD-W", "error", "INCOMPLETE_ITEM_WEIGHT") in by_sku_code
+    assert ("CHILD-B2", "error", "DUPLICATE_VARIATION_ATTRIBUTES") in by_sku_code
+
+    # Baby/apparel sizes ("6M", "2L") and non-GTIN/non-FBA clean rows must not false-positive
+    new_codes = {
+        "FBA_MISSING_PACKAGE_WEIGHT",
+        "FULL_UPDATE_MISSING_PART_NUMBER",
+        "INCOMPLETE_PACKAGE_WEIGHT",
+        "INCOMPLETE_ITEM_WEIGHT",
+        "INVALID_WEIGHT",
+        "BARE_MEASURE_IN_SIZE",
+        "DUPLICATE_VARIATION_ATTRIBUTES",
+    }
+    assert not any(
+        i.sku in {"PARENT-A", "PARENT-B", "CHILD-CLEAN", "CHILD-B1"} and i.code in new_codes
+        for i in issues
+    )
+    assert ("CHILD-BAD-W", "warning", "BARE_MEASURE_IN_SIZE") not in by_sku_code
+
+    # partial_update: omitted weight/part_number is fine, but unit-without-value still errors
+    partial_rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "CHILD-P-OK",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "partial_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-A",
+            "variation_theme#1.name": "SIZE",
+            "amzn1.volt.ca.product_id_type": "ean",
+            "amzn1.volt.ca.product_id_value": "1234567890125",
+            "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+        },
+        {
+            "contribution_sku#1.value": "CHILD-P-HALF",
+            "product_type#1.value": "TEST_PRODUCT",
+            "::record_action": "partial_update",
+            "item_package_weight#1.unit": "grams",
+        },
+    ]
+    partial_issues = validate_rows(partial_rows, schema)
+    assert not any(i.sku == "CHILD-P-OK" and i.code in new_codes for i in partial_issues)
+    assert any(
+        i.sku == "CHILD-P-HALF" and i.severity == "error" and i.code == "INCOMPLETE_PACKAGE_WEIGHT"
+        for i in partial_issues
+    )
