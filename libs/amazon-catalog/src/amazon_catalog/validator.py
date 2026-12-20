@@ -122,6 +122,29 @@ def _check_parent_row(
                     f"Parent SKU must not carry offer attribute {key!r}.",
                 ),
             )
+    pid_type = str(row.get("amzn1.volt.ca.product_id_type", "")).strip().lower()
+    pid_val = str(row.get("amzn1.volt.ca.product_id_value", "")).strip()
+    if pid_type in {"ean", "gtin", "upc", "isbn"}:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "PARENT_HAS_GTIN",
+                sku,
+                "amzn1.volt.ca.product_id_type",
+                f"Parent SKU must not carry GTIN product_id_type {pid_type!r} (Amazon 100835).",
+            ),
+        )
+    elif pid_type == "asin" or (not pid_type and pid_val):
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "PARENT_HAS_PRODUCT_ID",
+                sku,
+                "amzn1.volt.ca.product_id_value",
+                "Parent SKU carries product_id; omit product_id on variation parents to avoid "
+                "cross-store ASIN conflicts (Amazon 101077).",
+            ),
+        )
     return issues
 
 

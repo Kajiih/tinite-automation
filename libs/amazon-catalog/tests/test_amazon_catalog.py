@@ -1547,3 +1547,36 @@ def test_compile_and_diff_filter_items_by_marketplace_presence(tmp_path: Path) -
         diff_catalog_vs_template(fr_only, tpl)
     with pytest.raises(ValueError, match=r"No catalog items target marketplace 'NL'.*FR"):
         compile_to_template(fr_only, tpl, tmp_path / "fail.xlsm")
+
+
+@pytest.mark.parametrize(
+    ("pid_type", "pid_val", "expected_severity", "expected_code"),
+    [
+        ("ean", "3760354999999", "error", "PARENT_HAS_GTIN"),
+        ("gtin", "3760354999999", "error", "PARENT_HAS_GTIN"),
+        ("asin", "B0TEST1234", "warning", "PARENT_HAS_PRODUCT_ID"),
+    ],
+)
+def test_validator_flags_product_id_on_variation_parent(
+    tmp_path: Path,
+    pid_type: str,
+    pid_val: str,
+    expected_severity: str,
+    expected_code: str,
+) -> None:
+    tpl = _make_feed256_template(tmp_path / "tpl.xlsm")
+    schema = load_template_schema(tpl)
+    rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "PARENT-1",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "SIZE",
+            "amzn1.volt.ca.product_id_type": pid_type,
+            "amzn1.volt.ca.product_id_value": pid_val,
+        },
+    ]
+    issues = validate_rows(rows, schema)
+    matches = [i for i in issues if i.code == expected_code]
+    assert len(matches) == 1
+    assert matches[0].severity == expected_severity
