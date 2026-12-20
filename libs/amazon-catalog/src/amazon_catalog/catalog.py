@@ -3,13 +3,38 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
+    from amazon_catalog.profile import CatalogProfile
+
 ScalarValue = str | int | float | bool
+AttributeValue = ScalarValue | None
+
+# Offer attributes that must never appear on non-buyable parent rows.
+PARENT_FORBIDDEN_OFFER_PREFIXES: tuple[str, ...] = (
+    "condition_type#",
+    "condition_note#",
+    "purchasable_offer",
+    "list_price#",
+    "fulfillment_availability#",
+)
+
+# Per-row identity attributes that must come from items/templates, never from reusable profiles.
+RESERVED_PROFILE_KEYS: frozenset[str] = frozenset({
+    "contribution_sku#1.value",
+    "product_type#1.value",
+    "::record_action",
+    "parentage_level#1.value",
+    "child_parent_sku_relationship#1.parent_sku",
+    "child_parent_sku_relationship#1.child_relationship_type",
+    "amzn1.volt.ca.product_id_value",
+})
 
 # Canonical feedType=256 keys representing marketplace-localized copy, IDs, pricing, or nodes.
 LOCALIZED_KEYS: frozenset[str] = frozenset({
@@ -51,24 +76,87 @@ SHARED_DESPITE_LANGUAGE_TAG: frozenset[str] = frozenset({
 })
 
 
+def _catalog_error(msg: str) -> NoReturn:
+    raise ValueError(msg)
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    _catalog_error(f"Non-standard JSON constant {token!r} is not allowed.")
+
+
+def _validate_catalog_attrs(
+    raw: dict[object, object],
+    *,
+    sku: str,
+) -> dict[str, AttributeValue]:
+    out: dict[str, AttributeValue] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            _catalog_error(f"Catalog item {sku!r}: attribute key {k!r} must be a string.")
+        if v is None or isinstance(v, (str, bool, int)):
+            out[k] = v
+        elif isinstance(v, float):
+            if not math.isfinite(v):
+                _catalog_error(f"Catalog item {sku!r}: {k} must be a finite number.")
+            out[k] = v
+        else:
+            _catalog_error(
+                f"Catalog item {sku!r}: {k} must be a scalar or null, got {type(v).__name__}."
+            )
+    return out
+
+
+def _apply_overlay(
+    target: dict[str, ScalarValue],
+    overlay: Mapping[str, AttributeValue],
+) -> None:
+    for key, val in overlay.items():
+        if val is None:
+            target.pop(key, None)
+        else:
+            target[key] = val
+
+
 @dataclass
 class ProductItem:
     """Single SKU (standalone, parent, or child) with shared facts + per-marketplace overrides."""
 
     sku: str
     product_type: str
-    shared: dict[str, ScalarValue] = field(default_factory=dict)
-    marketplaces: dict[str, dict[str, ScalarValue]] = field(default_factory=dict)
+    shared: dict[str, AttributeValue] = field(default_factory=dict)
+    marketplaces: dict[str, dict[str, AttributeValue]] = field(default_factory=dict)
 
-    def resolved_attributes(self, country: str, *, record_action: str) -> dict[str, ScalarValue]:
-        """Merge shared attributes with marketplace overrides and record action."""
-        merged: dict[str, ScalarValue] = {
-            "contribution_sku#1.value": self.sku,
-            "product_type#1.value": self.product_type,
-            "::record_action": record_action,
-        }
-        merged.update(self.shared)
-        merged.update(self.marketplaces.get(country.upper(), {}))
+    def resolved_attributes(
+        self,
+        country: str,
+        *,
+        record_action: str,
+        profile: CatalogProfile | None = None,
+    ) -> dict[str, ScalarValue]:
+        """Resolve profile layers + shared + marketplace overrides into concrete scalar values."""
+        cc = country.upper()
+        mkt_attrs = self.marketplaces.get(cc, {})
+        raw_parentage = (
+            mkt_attrs["parentage_level#1.value"]
+            if "parentage_level#1.value" in mkt_attrs
+            else self.shared.get("parentage_level#1.value")
+        )
+        is_parent = raw_parentage is not None and str(raw_parentage).strip().lower() == "parent"
+
+        merged: dict[str, ScalarValue] = {}
+        if profile is not None:
+            for layer in profile.layers:
+                _apply_overlay(merged, layer.shared)
+                if not is_parent:
+                    _apply_overlay(merged, layer.offer_shared)
+                _apply_overlay(merged, layer.marketplaces.get(cc, {}))
+
+        _apply_overlay(merged, self.shared)
+        _apply_overlay(merged, mkt_attrs)
+
+        merged["contribution_sku#1.value"] = self.sku
+        merged["product_type#1.value"] = self.product_type
+        merged["::record_action"] = record_action
         return merged
 
 
@@ -102,18 +190,42 @@ class Catalog:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Catalog:
         """Deserialize from a dictionary produced by `to_dict`."""
-        items = [
-            ProductItem(
-                sku=str(raw["sku"]),
-                product_type=str(raw["product_type"]),
-                shared=dict(raw.get("shared", {})),
-                marketplaces={
-                    str(mkt).upper(): dict(attrs)
-                    for mkt, attrs in raw.get("marketplaces", {}).items()
-                },
+        raw_items = data.get("items", [])
+        if not isinstance(raw_items, list):
+            _catalog_error("Catalog 'items' must be a list.")
+        items: list[ProductItem] = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                _catalog_error("Each catalog item must be a JSON object.")
+            raw_shared = raw.get("shared", {})
+            if not isinstance(raw_shared, dict):
+                _catalog_error(f"Catalog item {raw.get('sku')!r}: 'shared' must be a JSON object.")
+            raw_mkts = raw.get("marketplaces", {})
+            if not isinstance(raw_mkts, dict):
+                _catalog_error(
+                    f"Catalog item {raw.get('sku')!r}: 'marketplaces' must be a JSON object."
+                )
+            mkts: dict[str, dict[str, AttributeValue]] = {}
+            for mkt_key, attrs in raw_mkts.items():
+                if not isinstance(attrs, dict):
+                    _catalog_error(
+                        f"Catalog item {raw.get('sku')!r}: marketplaces.{mkt_key} "
+                        "must be a JSON object."
+                    )
+                norm_cc = str(mkt_key).strip().upper()
+                if norm_cc in mkts:
+                    _catalog_error(
+                        f"Catalog item {raw.get('sku')!r}: duplicate marketplace key {norm_cc!r}."
+                    )
+                mkts[norm_cc] = _validate_catalog_attrs(attrs, sku=str(raw.get("sku", "")))
+            items.append(
+                ProductItem(
+                    sku=str(raw["sku"]),
+                    product_type=str(raw["product_type"]),
+                    shared=_validate_catalog_attrs(raw_shared, sku=str(raw.get("sku", ""))),
+                    marketplaces=mkts,
+                )
             )
-            for raw in data.get("items", [])
-        ]
         return cls(
             schema_version=int(data.get("schema_version", 1)),
             name=str(data.get("name", "")),
@@ -172,4 +284,16 @@ class Catalog:
     @classmethod
     def load_json(cls, path: Path) -> Catalog:
         """Load canonical catalog from a UTF-8 JSON file."""
-        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            msg = f"Cannot read catalog {path}: {exc}"
+            raise ValueError(msg) from exc
+        try:
+            data = json.loads(raw_text, parse_constant=_reject_json_constant)
+        except json.JSONDecodeError as exc:
+            msg = f"Invalid JSON in catalog {path.name}: {exc}"
+            raise ValueError(msg) from exc
+        if not isinstance(data, dict):
+            _catalog_error(f"Catalog {path.name} must contain a top-level JSON object.")
+        return cls.from_dict(data)

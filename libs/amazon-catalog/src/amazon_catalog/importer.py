@@ -18,7 +18,7 @@ from amazon_catalog.schema import load_template_schema
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from amazon_catalog.catalog import ScalarValue
+    from amazon_catalog.catalog import AttributeValue, ScalarValue
     from amazon_catalog.schema import TemplateSchema
 
 _GPSR_MFR_EMAIL = "gpsr_manufacturer_reference#1.gpsr_manufacturer_email_address"
@@ -339,8 +339,8 @@ def _row_to_item(
     if not product_type and schema.product_types:
         product_type = schema.product_types[0]
 
-    shared: dict[str, ScalarValue] = {}
-    localized: dict[str, ScalarValue] = {}
+    shared: dict[str, AttributeValue] = {}
+    localized: dict[str, AttributeValue] = {}
     for k, v in canonical_row.items():
         col_def = schema.columns_by_canonical.get(k)
         is_schema_localized = (

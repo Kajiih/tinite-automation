@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from amazon_catalog.catalog import Catalog
+    from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.schema import TemplateSchema
     from amazon_catalog.validator import ValidationIssue
 
@@ -44,11 +45,12 @@ def diff_catalog_vs_template(
     template_path: Path,
     *,
     record_action: str = "partial_update",
+    profile: CatalogProfile | None = None,
 ) -> DiffReport:
     """Diff a canonical Catalog against a target Amazon template and run pre-upload validation."""
     schema = load_template_schema(template_path)
     resolved_rows = [
-        item.resolved_attributes(schema.country, record_action=record_action)
+        item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
         for item in catalog.items
     ]
     used_keys = {k for row in resolved_rows for k in row}
@@ -60,7 +62,7 @@ def diff_catalog_vs_template(
         if cdef.is_required and ckey not in used_keys:
             missing_req.append((ckey, cdef.label, cdef.required))
 
-    issues = tuple(validate_rows(resolved_rows, schema))
+    issues = tuple(validate_rows(resolved_rows, schema, profile=profile))
     return DiffReport(
         country=schema.country,
         template_timestamp=schema.timestamp,
@@ -78,6 +80,7 @@ def compile_to_template(
     *,
     record_action: str = "partial_update",
     allow_errors: bool = False,
+    profile: CatalogProfile | None = None,
 ) -> CompileResult:
     """Compile a canonical Catalog into a fresh Amazon `feedType=256` `.xlsm` copy."""
     schema: TemplateSchema = load_template_schema(template_path)
@@ -86,10 +89,10 @@ def compile_to_template(
         raise ValueError(msg)
 
     resolved_rows = [
-        item.resolved_attributes(schema.country, record_action=record_action)
+        item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
         for item in catalog.items
     ]
-    issues = validate_rows(resolved_rows, schema)
+    issues = validate_rows(resolved_rows, schema, profile=profile)
     errors = [iss for iss in issues if iss.severity == "error"]
     if errors and not allow_errors:
         summary = "\n".join(f"  [{e.code}] {e.sku} ({e.attribute}): {e.message}" for e in errors)

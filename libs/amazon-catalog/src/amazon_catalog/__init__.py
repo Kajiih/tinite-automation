@@ -10,6 +10,7 @@ from amazon_catalog.compiler import (
     diff_catalog_vs_template,
 )
 from amazon_catalog.importer import ImportResult, import_workbook
+from amazon_catalog.profile import CatalogProfile, ProfileLayer, load_profile
 from amazon_catalog.report import (
     ProcessingFinding,
     ProcessingReport,
@@ -21,18 +22,21 @@ from amazon_catalog.validator import ValidationIssue, validate_rows
 
 __all__ = [
     "Catalog",
+    "CatalogProfile",
     "CompileResult",
     "DiffReport",
     "ImportResult",
     "ProcessingFinding",
     "ProcessingReport",
     "ProductItem",
+    "ProfileLayer",
     "SkuSubmissionStatus",
     "TemplateSchema",
     "ValidationIssue",
     "compile_to_template",
     "diff_catalog_vs_template",
     "import_workbook",
+    "load_profile",
     "load_template_schema",
     "parse_processing_summary",
     "validate_rows",

@@ -7,12 +7,17 @@ import io
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from amazon_catalog.catalog import Catalog
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
 from amazon_catalog.importer import import_workbook
+from amazon_catalog.profile import load_profile
 from amazon_catalog.report import parse_processing_summary
 from amazon_catalog.schema import load_template_schema
+
+if TYPE_CHECKING:
+    from amazon_catalog.profile import CatalogProfile
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -53,9 +58,21 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_optional_profile(raw: str | None) -> CatalogProfile | None:
+    if raw is None:
+        return None
+    if not raw.strip():
+        msg = "--profile path cannot be empty."
+        raise ValueError(msg)
+    return load_profile(Path(raw))
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
     cat = Catalog.load_json(Path(args.catalog))
-    rep = diff_catalog_vs_template(cat, Path(args.template), record_action=args.action)
+    prof = _load_optional_profile(args.profile)
+    rep = diff_catalog_vs_template(
+        cat, Path(args.template), record_action=args.action, profile=prof
+    )
     print(f"Target: {rep.country} (template={rep.template_timestamp})")
     print(f"Mapped attributes:   {len(rep.mapped_attributes)}")
     print(f"Unmapped attributes: {len(rep.unmapped_catalog_attributes)}")
@@ -75,12 +92,14 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 def _cmd_compile(args: argparse.Namespace) -> int:
     cat = Catalog.load_json(Path(args.catalog))
+    prof = _load_optional_profile(args.profile)
     res = compile_to_template(
         cat,
         Path(args.template),
         Path(args.output),
         record_action=args.action,
         allow_errors=args.force,
+        profile=prof,
     )
     print(f"Compiled {res.row_count} SKU(s) for {res.country} -> {res.output_path}")
     for iss in res.issues:
@@ -148,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument(
         "--action", default="partial_update", choices=("partial_update", "full_update")
     )
+    p_diff.add_argument("--profile", help="Optional declarative product-line profile JSON.")
     p_diff.set_defaults(func=_cmd_diff)
 
     p_cmp = sub.add_parser("compile", help="Compile canonical JSON into a fresh .xlsm copy.")
@@ -157,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument(
         "--action", default="partial_update", choices=("partial_update", "full_update")
     )
+    p_cmp.add_argument("--profile", help="Optional declarative product-line profile JSON.")
     p_cmp.add_argument("--force", action="store_true", help="Write even with validation errors.")
     p_cmp.set_defaults(func=_cmd_compile)
 
@@ -168,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

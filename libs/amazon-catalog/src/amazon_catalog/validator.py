@@ -8,8 +8,11 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from amazon_catalog.catalog import PARENT_FORBIDDEN_OFFER_PREFIXES
+
 if TYPE_CHECKING:
     from amazon_catalog.catalog import ScalarValue
+    from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.schema import TemplateSchema
 
 Severity = Literal["error", "warning"]
@@ -41,14 +44,6 @@ _BARE_MEASURE_SIZE_RE = re.compile(
     r"[oO][zZ]|[fF][lL]\.?\s*[oO][zZ]|[mM][mM]|[cC][mM]|[iI][nN]|g)|\s+[lm])$",
 )
 _GTIN_ID_TYPES = frozenset({"EAN", "GTIN", "UPC"})
-
-_PARENT_FORBIDDEN_OFFER_PREFIXES = (
-    "condition_type#",
-    "condition_note#",
-    "purchasable_offer",
-    "list_price#",
-    "fulfillment_availability#",
-)
 
 _SKIP_TEXT_HYGIENE_PREFIXES = (
     "::",
@@ -117,7 +112,7 @@ def _check_parent_row(
                     "Parent SKU must not carry fulfillment_channel_code.",
                 ),
             )
-        elif key.startswith(_PARENT_FORBIDDEN_OFFER_PREFIXES):
+        elif key.startswith(PARENT_FORBIDDEN_OFFER_PREFIXES):
             issues.append(
                 ValidationIssue(
                     "error",
@@ -646,6 +641,8 @@ def _check_variation_siblings(resolved_rows: list[dict[str, ScalarValue]]) -> li
 def validate_rows(
     resolved_rows: list[dict[str, ScalarValue]],
     schema: TemplateSchema,
+    *,
+    profile: CatalogProfile | None = None,
 ) -> list[ValidationIssue]:
     """Validate canonical resolved SKU rows against `schema` and Amazon safety invariants."""
     issues: list[ValidationIssue] = []
@@ -677,6 +674,22 @@ def validate_rows(
 
     for row in resolved_rows:
         sku = str(row.get("contribution_sku#1.value", "<empty>")).strip()
+        if profile is not None and profile.product_types:
+            pt = str(row.get("product_type#1.value", "")).strip()
+            if pt not in profile.product_types:
+                msg = (
+                    f"product_type {pt!r} is not allowed by profile {profile.name!r} "
+                    f"(allowed: {profile.product_types})."
+                )
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        "PROFILE_PRODUCT_TYPE_MISMATCH",
+                        sku,
+                        "product_type#1.value",
+                        msg,
+                    ),
+                )
         issues.extend(_check_variation(sku, row, parent_themes))
         issues.extend(_check_fulfillment_and_id(sku, row))
         issues.extend(_check_schema_and_hygiene(sku, row, schema))

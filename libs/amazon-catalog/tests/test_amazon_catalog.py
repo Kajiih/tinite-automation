@@ -14,6 +14,7 @@ from amazon_catalog.cli import main as cli_main
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
 from amazon_catalog.importer import import_workbook
 from amazon_catalog.ooxml import read_sheet_rows
+from amazon_catalog.profile import load_profile
 from amazon_catalog.report import ProcessingReport, SkuSubmissionStatus, parse_processing_summary
 from amazon_catalog.schema import is_strictly_required, load_template_schema
 from amazon_catalog.validator import validate_rows
@@ -1082,3 +1083,312 @@ def test_validator_full_update_and_variation_sibling_checks(tmp_path: Path) -> N
         i.sku == "CHILD-P-HALF" and i.severity == "error" and i.code == "INCOMPLETE_PACKAGE_WEIGHT"
         for i in partial_issues
     )
+
+
+def _make_sample_profile_chain(tmp_path: Path) -> Path:
+    profiles_dir = tmp_path / "profiles"
+    (profiles_dir / "brands").mkdir(parents=True)
+    (profiles_dir / "lines").mkdir(parents=True)
+    (profiles_dir / "seller.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "acme-seller",
+            "shared": {
+                "batteries_required#1.value": False,
+                "manufacturer#1.value": "SellerDefaultMfr",
+                "title_differentiation#1.value": "SellerSharedHighlight",
+            },
+            "offer_shared": {
+                "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+                "item_weight#1.unit": "grams",
+            },
+            "marketplaces": {
+                "NL": {
+                    "recommended_browse_nodes#1.value": "99999999",
+                    "manufacturer#1.value": "SellerMktMfr",
+                    "title_differentiation#1.value": "SellerNLHighlight",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (profiles_dir / "brands" / "alpha.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "brand-alpha",
+            "extends": "../seller.json",
+            "product_types": ["SANITARY_NAPKIN"],
+            "shared": {"manufacturer#1.value": "BrandAlpha"},
+        }),
+        encoding="utf-8",
+    )
+    line_path = profiles_dir / "lines" / "alpha-pads.json"
+    line_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "alpha-pads",
+            "extends": "../brands/alpha.json",
+            "shared": {
+                "item_name#1.value": "Profile Default Title",
+                "title_differentiation#1.value": None,
+            },
+            "offer_shared": {"item_package_weight#1.unit": "grams"},
+            "metadata": {"notes": ["ignored during compilation"]},
+        }),
+        encoding="utf-8",
+    )
+    return line_path
+
+
+def test_profile_inheritance_precedence_parent_isolation_and_null_tombstones(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify total-order layer precedence, offer_shared parent isolation, null tombstones, CLI."""
+    tpl = _make_feed256_template(tmp_path / "nl_template.xlsm")
+    line_path = _make_sample_profile_chain(tmp_path)
+    profile = load_profile(line_path)
+    assert [layer.name for layer in profile.layers] == [
+        "acme-seller",
+        "brand-alpha",
+        "alpha-pads",
+    ]
+    assert profile.product_types == ("SANITARY_NAPKIN",)
+
+    cat = Catalog(
+        name="alpha-test",
+        items=[
+            ProductItem(
+                sku="ALPHA-PARENT",
+                product_type="SANITARY_NAPKIN",
+                shared={"parentage_level#1.value": "parent", "variation_theme#1.name": "SIZE"},
+            ),
+            ProductItem(
+                sku="ALPHA-CHILD",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "ALPHA-PARENT",
+                    "variation_theme#1.name": "SIZE",
+                    "item_weight#1.value": 100,
+                    "item_package_weight#1.value": 120,
+                    "recommended_browse_nodes#1.value": "16451584031",
+                    "contribution_sku#1.value": "WRONG-SKU",
+                },
+                marketplaces={"NL": {"item_name#1.value": "Child Custom Title"}},
+            ),
+            ProductItem(
+                sku="ALPHA-SOLO",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "fulfillment_availability#1.fulfillment_channel_code": None,
+                    "item_weight#1.unit": None,
+                    "item_package_weight#1.unit": None,
+                },
+            ),
+            ProductItem(
+                sku="ALPHA-DEMOTED",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "item_weight#1.value": 80,
+                    "item_package_weight#1.value": 90,
+                },
+                marketplaces={"NL": {"parentage_level#1.value": None}},
+            ),
+        ],
+    )
+
+    resolved = [
+        it.resolved_attributes("NL", record_action="partial_update", profile=profile)
+        for it in cat.items
+    ]
+    assert resolved[0]["manufacturer#1.value"] == "BrandAlpha"
+    assert resolved[0]["recommended_browse_nodes#1.value"] == "99999999"
+    assert "title_differentiation#1.value" not in resolved[0]
+    assert "fulfillment_availability#1.fulfillment_channel_code" not in resolved[0]
+    assert resolved[1]["contribution_sku#1.value"] == "ALPHA-CHILD"
+    assert resolved[1]["recommended_browse_nodes#1.value"] == "16451584031"
+    assert resolved[1]["fulfillment_availability#1.fulfillment_channel_code"] == "AMAZON_EU"
+    assert resolved[1]["item_name#1.value"] == "Child Custom Title"
+    assert "fulfillment_availability#1.fulfillment_channel_code" not in resolved[2]
+    assert "parentage_level#1.value" not in resolved[3]
+    assert resolved[3]["fulfillment_availability#1.fulfillment_channel_code"] == "AMAZON_EU"
+
+    # Without --profile, `null` tombstones strip cleanly without errors
+    no_prof_rep = diff_catalog_vs_template(Catalog(name="solo", items=[cat.items[2]]), tpl)
+    assert not any(i.severity == "error" for i in no_prof_rep.issues)
+
+    # CLI diff + compile with --profile
+    cat_path = tmp_path / "cat.json"
+    cat.save_json(cat_path)
+    out_xlsm = tmp_path / "out.xlsm"
+    assert cli_main(["diff", str(cat_path), str(tpl), "--profile", str(line_path)]) == 0
+    assert (
+        cli_main([
+            "compile",
+            str(cat_path),
+            str(tpl),
+            "--profile",
+            str(line_path),
+            "-o",
+            str(out_xlsm),
+        ])
+        == 0
+    )
+    with zipfile.ZipFile(out_xlsm) as zf:
+        rows = read_sheet_rows(zf, "xl/worksheets/sheet1.xml")
+    assert rows[7][8] == "BrandAlpha"
+    assert 11 not in rows[7]
+    assert rows[8][11] == "Fulfillment by Amazon (EU)"
+    assert 11 not in rows[9]
+    assert rows[10][11] == "Fulfillment by Amazon (EU)"
+
+    # Missing or empty --profile on existing catalog/template fails loudly in load_profile
+    _ = capsys.readouterr()
+    nope = str(tmp_path / "nope.json")
+    assert cli_main(["diff", str(cat_path), str(tpl), "--profile", nope]) == 1
+    assert "nope.json" in capsys.readouterr().err
+    assert cli_main(["diff", str(cat_path), str(tpl), "--profile", ""]) == 1
+    assert "empty" in capsys.readouterr().err
+
+    # Wrong product_type for profile fails loudly with PROFILE_PRODUCT_TYPE_MISMATCH
+    wrong_line = line_path.parent / "other-pt.json"
+    wrong_line.write_text(
+        json.dumps({"schema_version": 1, "name": "other-pt", "product_types": ["MENSTRUAL_CUP"]}),
+        encoding="utf-8",
+    )
+    bad_rep = diff_catalog_vs_template(cat, tpl, profile=load_profile(wrong_line))
+    assert any(
+        i.severity == "error" and i.code == "PROFILE_PRODUCT_TYPE_MISMATCH"
+        for i in bad_rep.issues
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_json", "match"),
+    [
+        (json.dumps({"schema_version": True, "name": "p"}), "schema_version"),
+        (json.dumps({"schema_version": 2, "name": "p"}), "schema_version"),
+        (json.dumps({"schema_version": 1, "name": "p", "bogus": 1}), "unknown top-level"),
+        (json.dumps({"schema_version": 1, "name": "p", "shared": None}), "JSON object"),
+        (json.dumps({"schema_version": 1, "name": "p", "product_types": []}), "non-empty list"),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "shared": {" bad_key ": "x"}}),
+            "trimmed",
+        ),
+        (
+            json.dumps({
+                "schema_version": 1,
+                "name": "p",
+                "shared": {"fulfillment_availability#1.quantity": 5},
+            }),
+            "offer attribute",
+        ),
+        (
+            json.dumps({
+                "schema_version": 1,
+                "name": "p",
+                "marketplaces": {"FR": {"list_price#1.value_with_tax": 10}},
+            }),
+            "offer attribute",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "marketplaces": {"FR": None}}),
+            "JSON object",
+        ),
+        (
+            json.dumps({
+                "schema_version": 1,
+                "name": "p",
+                "shared": {"parentage_level#1.value": "child"},
+            }),
+            "reserved per-SKU",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "marketplaces": {"GB": {}}}),
+            "use 'UK'",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "marketplaces": {"XX": {}}}),
+            "unknown marketplace",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "marketplaces": {"nl": {}, "NL": {}}}),
+            "duplicate marketplace",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "extends": "..\\base.json"}),
+            "forward slashes",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "extends": "/abs/base.json"}),
+            "relative",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "extends": "C:/abs/base.json"}),
+            "relative",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "extends": "C:base.json"}),
+            "relative",
+        ),
+        (
+            json.dumps({"schema_version": 1, "name": "p", "shared": {"x": ["not", "scalar"]}}),
+            "scalar or null",
+        ),
+        ('{"schema_version": 1, "name": "p", "shared": {"x": NaN}}', "Non-standard JSON"),
+        ('{"schema_version": 1, "name": "p", "shared": {"a": 1, "a": 2}}', "Duplicate JSON key"),
+    ],
+)
+def test_load_profile_rejects_invalid_schemas(
+    tmp_path: Path,
+    raw_json: str,
+    match: str,
+) -> None:
+    p = tmp_path / "bad.json"
+    p.write_text(raw_json, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_profile(p)
+
+
+def test_load_profile_rejects_cycles_and_excessive_depth(tmp_path: Path) -> None:
+    # Direct cycle: a -> b -> a
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text(
+        json.dumps({"schema_version": 1, "name": "a", "extends": "b.json"}),
+        encoding="utf-8",
+    )
+    b.write_text(
+        json.dumps({"schema_version": 1, "name": "b", "extends": "a.json"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        load_profile(a)
+
+    # Exact depth boundary: 5 hops (6 files) succeeds; 6 hops (7 files) fails
+    for i in range(7):
+        obj: dict[str, object] = {"schema_version": 1, "name": f"l{i}"}
+        if i > 0:
+            obj["extends"] = f"l{i - 1}.json"
+        (tmp_path / f"l{i}.json").write_text(json.dumps(obj), encoding="utf-8")
+    assert len(load_profile(tmp_path / "l5.json").layers) == 6
+    with pytest.raises(ValueError, match="maximum depth"):
+        load_profile(tmp_path / "l6.json")
+
+    # Malformed catalog JSON (null container / NaN) raises ValueError cleanly
+    bad_cat = tmp_path / "bad_cat.json"
+    bad_cat.write_text(
+        '{"items": [{"sku": "S", "product_type": "P", "shared": null}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="JSON object"):
+        Catalog.load_json(bad_cat)
+    bad_nan = tmp_path / "bad_nan.json"
+    bad_nan.write_text(
+        '{"items": [{"sku": "S", "product_type": "P", "shared": {"w": NaN}}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-standard JSON"):
+        Catalog.load_json(bad_nan)
