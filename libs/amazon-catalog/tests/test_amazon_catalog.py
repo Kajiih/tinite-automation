@@ -1392,3 +1392,113 @@ def test_load_profile_rejects_cycles_and_excessive_depth(tmp_path: Path) -> None
     )
     with pytest.raises(ValueError, match="Non-standard JSON"):
         Catalog.load_json(bad_nan)
+
+
+def test_import_scopes_all_pricing_keys_to_marketplace(tmp_path: Path) -> None:
+    mkt = "marketplace_id=A13V1IB3VIYZZH"
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-20T10:00:00Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A13V1IB3VIYZZH",
+        "contentLanguageTag": "fr_FR",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"SWIMWEAR").decode(),
+        "attributeSettings": base64.b64encode(b"[]").decode(),
+    })
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Type", "product_type#1.value"),
+        (
+            "C",
+            "Min Price",
+            f"purchasable_offer[{mkt}][audience=ALL]#1.minimum_seller_allowed_price#1.schedule#1.value_with_tax",
+        ),
+        ("D", "Currency", f"list_price[{mkt}]#1.currency"),
+        ("E", "Weight", f"item_weight[{mkt}]#1.value"),
+    ]
+    row4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    row5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    row7 = (
+        '<c r="A7" t="inlineStr"><is><t>SKU-SWIM-1</t></is></c>'
+        '<c r="B7" t="inlineStr"><is><t>SWIMWEAR</t></is></c>'
+        '<c r="C7" t="inlineStr"><is><t>19,50</t></is></c>'
+        '<c r="D7" t="inlineStr"><is><t>EUR</t></is></c>'
+        '<c r="E7" t="inlineStr"><is><t>60</t></is></c>'
+    )
+    qs_xml = qs.replace("&", "&amp;")
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs_xml}</t></is></c></row>'
+        f'<row r="4">{row4}</row><row r="5">{row5}</row><row r="7">{row7}</row>'
+        "</sheetData></worksheet>"
+    )
+    wb_path = tmp_path / "fr_pricing.xlsm"
+    with zipfile.ZipFile(wb_path, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    item = import_workbook(wb_path).catalog.items[0]
+    min_key = (
+        "purchasable_offer[audience=ALL]#1.minimum_seller_allowed_price#1.schedule#1.value_with_tax"
+    )
+    assert min_key not in item.shared
+    assert "list_price#1.currency" not in item.shared
+    assert item.marketplaces["FR"][min_key] == pytest.approx(19.5)
+    assert item.marketplaces["FR"]["list_price#1.currency"] == "EUR"
+    assert item.shared["item_weight#1.value"] == 60
+
+
+def test_import_pscustom_and_skips_instruction_row(tmp_path: Path) -> None:
+    sig = base64.b64encode(b"UNDERPANTS").decode()
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>TemplateType=pscustom</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>Version=2025.0121</t></is></c>'
+        f'<c r="C1" t="inlineStr"><is><t>TemplateSignature={sig}</t></is></c>'
+        "</row>"
+        '<row r="2">'
+        '<c r="A2" t="inlineStr"><is><t>Errors</t></is></c>'
+        '<c r="B2" t="inlineStr"><is><t>Suggestions</t></is></c>'
+        '<c r="C2" t="inlineStr"><is><t>Type</t></is></c>'
+        '<c r="D2" t="inlineStr"><is><t>SKU</t></is></c>'
+        '<c r="E2" t="inlineStr"><is><t>Title</t></is></c>'
+        "</row>"
+        '<row r="3">'
+        '<c r="A3" t="inlineStr"><is><t>number_of_attributes_with_errors</t></is></c>'
+        '<c r="B3" t="inlineStr"><is><t>number_of_attributes_with_other_suggestions</t></is></c>'
+        '<c r="C3" t="inlineStr"><is><t>feed_product_type</t></is></c>'
+        '<c r="D3" t="inlineStr"><is><t>item_sku</t></is></c>'
+        '<c r="E3" t="inlineStr"><is><t>item_name</t></is></c>'
+        "</row>"
+        '<row r="4">'
+        '<c r="C4" t="inlineStr"><is><t>You must delete this line. Only use POLISH.</t></is></c>'
+        '<c r="D4" t="inlineStr"><is><t>You must delete this line. Only use POLISH.</t></is></c>'
+        "</row>"
+        '<row r="5">'
+        '<c r="A5" t="inlineStr"><is><t>SUKCES (OSTRZEŻENIA: 1)</t></is></c>'
+        '<c r="B5" t="inlineStr"><is><t>0</t></is></c>'
+        '<c r="C5" t="inlineStr"><is><t>underpants</t></is></c>'
+        '<c r="D5" t="inlineStr"><is><t>SKU-PL-1</t></is></c>'
+        '<c r="E5" t="inlineStr"><is><t>Sample Product PL</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    wb_path = tmp_path / "pl_pscustom.xlsx"
+    with zipfile.ZipFile(wb_path, "w") as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("xl/workbook.xml", _WORKBOOK_XML)
+        zf.writestr("xl/_rels/workbook.xml.rels", _RELS_XML)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    res = import_workbook(wb_path, country="PL")
+    assert res.unmapped_columns == ()
+    assert [it.sku for it in res.catalog.items] == ["SKU-PL-1"]
+    assert res.catalog.items[0].product_type == "UNDERPANTS"
+    assert res.catalog.items[0].marketplaces["PL"]["item_name#1.value"] == "Sample Product PL"

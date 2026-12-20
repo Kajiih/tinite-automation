@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from amazon_catalog.catalog import (
-    LOCALIZED_KEYS,
     SHARED_DESPITE_LANGUAGE_TAG,
     Catalog,
     ProductItem,
+    is_marketplace_scoped_key,
 )
 from amazon_catalog.ooxml import read_shared_strings, read_sheet_rows
 from amazon_catalog.schema import load_template_schema
@@ -89,6 +89,8 @@ FPTCUSTOM_TO_CANONICAL: dict[str, str] = {
 
 _IGNORED_LEGACY_COLS = frozenset({
     "update_delete",
+    "number_of_attributes_with_errors",
+    "number_of_attributes_with_other_suggestions",
     "relationship_type",
     "size_map",
     "color_map",
@@ -269,7 +271,7 @@ def _coerce_scalar(
         low = val.lower()
         if low in _BOOL_MAP:
             return _BOOL_MAP[low]
-    if canonical_key in NUMERIC_KEYS:
+    if canonical_key in NUMERIC_KEYS or canonical_key.endswith(".value_with_tax"):
         try:
             num = float(val.replace(",", "."))
         except ValueError:
@@ -333,9 +335,11 @@ def _row_to_item(
     mkt_country: str,
 ) -> ProductItem | None:
     sku = str(canonical_row.pop("contribution_sku#1.value", "")).strip()
-    if not sku:
+    if not sku or sku.lower().startswith("you must delete this line"):
         return None
     product_type = str(canonical_row.pop("product_type#1.value", "")).strip()
+    if product_type.lower().startswith("you must delete this line"):
+        return None
     if not product_type and schema.product_types:
         product_type = schema.product_types[0]
 
@@ -348,7 +352,7 @@ def _row_to_item(
             and col_def.is_language_scoped
             and k not in SHARED_DESPITE_LANGUAGE_TAG
         )
-        if k in LOCALIZED_KEYS or is_schema_localized:
+        if is_marketplace_scoped_key(k) or is_schema_localized:
             localized[k] = v
         else:
             shared[k] = v

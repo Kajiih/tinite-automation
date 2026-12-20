@@ -69,6 +69,18 @@ LOCALIZED_KEYS: frozenset[str] = frozenset({
     "compliance_media[content_type=user_manual]#1.source_location",
 })
 
+# Currency- and marketplace-scoped prefixes that must never be stored in item.shared.
+MARKETPLACE_SCOPED_PREFIXES: tuple[str, ...] = (
+    "purchasable_offer",
+    "list_price#",
+)
+
+
+def is_marketplace_scoped_key(canonical_key: str) -> bool:
+    """Return True if a canonical key belongs in marketplaces[cc] rather than item.shared."""
+    return canonical_key in LOCALIZED_KEYS or canonical_key.startswith(MARKETPLACE_SCOPED_PREFIXES)
+
+
 # Attributes that carry `[language_tag=...]` in feedType=256 Row 5 yet remain brand-wide constants.
 SHARED_DESPITE_LANGUAGE_TAG: frozenset[str] = frozenset({
     "brand#1.value",

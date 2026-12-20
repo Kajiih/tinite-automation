@@ -449,7 +449,7 @@ def load_template_schema(path: Path) -> TemplateSchema:
                 is_macro_ct=is_macro_ct,
                 has_vba=has_vba,
             )
-        if r1_a1.startswith("TemplateType=fptcustom"):
+        if r1_a1.startswith(("TemplateType=fptcustom", "TemplateType=pscustom")):
             return _load_fptcustom_schema(
                 path,
                 data_sheet,
