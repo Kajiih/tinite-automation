@@ -1502,3 +1502,48 @@ def test_import_pscustom_and_skips_instruction_row(tmp_path: Path) -> None:
     assert [it.sku for it in res.catalog.items] == ["SKU-PL-1"]
     assert res.catalog.items[0].product_type == "UNDERPANTS"
     assert res.catalog.items[0].marketplaces["PL"]["item_name#1.value"] == "Sample Product PL"
+
+
+def test_compile_and_diff_filter_items_by_marketplace_presence(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "nl_tpl.xlsm")
+    cat = Catalog(
+        name="multi",
+        items=[
+            ProductItem(
+                sku="SKU-BOTH",
+                product_type="SANITARY_NAPKIN",
+                shared={},
+                marketplaces={
+                    "NL": {"item_name#1.value": "NL Title"},
+                    "FR": {"item_name#1.value": "FR Title"},
+                },
+            ),
+            ProductItem(
+                sku="SKU-FR-ONLY",
+                product_type="SANITARY_NAPKIN",
+                shared={},
+                marketplaces={"FR": {"item_name#1.value": "FR Only"}},
+            ),
+            ProductItem(
+                sku="SKU-SHARED-ONLY",
+                product_type="SANITARY_NAPKIN",
+                shared={},
+                marketplaces={},
+            ),
+        ],
+    )
+    diff = diff_catalog_vs_template(cat, tpl)
+    assert diff.skipped_items == 1
+
+    out = tmp_path / "nl_out.xlsm"
+    res = compile_to_template(cat, tpl, out)
+    assert res.row_count == 2
+    assert res.skipped_items == 1
+    imported = import_workbook(out).catalog
+    assert [it.sku for it in imported.items] == ["SKU-BOTH", "SKU-SHARED-ONLY"]
+
+    fr_only = Catalog(name="fr_only", items=[cat.items[1]])
+    with pytest.raises(ValueError, match=r"No catalog items target marketplace 'NL'.*FR"):
+        diff_catalog_vs_template(fr_only, tpl)
+    with pytest.raises(ValueError, match=r"No catalog items target marketplace 'NL'.*FR"):
+        compile_to_template(fr_only, tpl, tmp_path / "fail.xlsm")

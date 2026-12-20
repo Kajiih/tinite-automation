@@ -12,7 +12,7 @@ from amazon_catalog.validator import validate_rows
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from amazon_catalog.catalog import Catalog
+    from amazon_catalog.catalog import Catalog, ProductItem
     from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.schema import TemplateSchema
     from amazon_catalog.validator import ValidationIssue
@@ -28,6 +28,7 @@ class DiffReport:
     unmapped_catalog_attributes: tuple[str, ...]
     missing_required_attributes: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
     issues: tuple[ValidationIssue, ...] = field(default_factory=tuple)
+    skipped_items: int = 0
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,23 @@ class CompileResult:
     country: str
     row_count: int
     issues: tuple[ValidationIssue, ...]
+    skipped_items: int = 0
+
+
+def _select_marketplace_items(catalog: Catalog, country: str) -> tuple[list[ProductItem], int]:
+    """Select items targeting `country` (plus shared-only items with empty `marketplaces`)."""
+    target = country.upper()
+    selected = [
+        item
+        for item in catalog.items
+        if not item.marketplaces or any(k.upper() == target for k in item.marketplaces)
+    ]
+    if catalog.items and not selected:
+        available = sorted({k.upper() for item in catalog.items for k in item.marketplaces})
+        avail_str = ", ".join(available) or "none"
+        msg = f"No catalog items target marketplace {target!r} (catalog markets: {avail_str})."
+        raise ValueError(msg)
+    return selected, len(catalog.items) - len(selected)
 
 
 def diff_catalog_vs_template(
@@ -49,9 +67,10 @@ def diff_catalog_vs_template(
 ) -> DiffReport:
     """Diff a canonical Catalog against a target Amazon template and run pre-upload validation."""
     schema = load_template_schema(template_path)
+    selected_items, skipped = _select_marketplace_items(catalog, schema.country)
     resolved_rows = [
         item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
-        for item in catalog.items
+        for item in selected_items
     ]
     used_keys = {k for row in resolved_rows for k in row}
     mapped = tuple(sorted(k for k in used_keys if k in schema.columns_by_canonical))
@@ -70,6 +89,7 @@ def diff_catalog_vs_template(
         unmapped_catalog_attributes=unmapped,
         missing_required_attributes=tuple(missing_req),
         issues=issues,
+        skipped_items=skipped,
     )
 
 
@@ -88,9 +108,10 @@ def compile_to_template(
         msg = f"Target must be feedType=256 (.xlsm), got {schema.fmt} ({template_path.name})."
         raise ValueError(msg)
 
+    selected_items, skipped = _select_marketplace_items(catalog, schema.country)
     resolved_rows = [
         item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
-        for item in catalog.items
+        for item in selected_items
     ]
     issues = validate_rows(resolved_rows, schema, profile=profile)
     errors = [iss for iss in issues if iss.severity == "error"]
@@ -121,4 +142,5 @@ def compile_to_template(
         country=schema.country,
         row_count=len(sheet_rows),
         issues=tuple(issues),
+        skipped_items=skipped,
     )

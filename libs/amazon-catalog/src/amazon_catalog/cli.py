@@ -76,6 +76,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     print(f"Target: {rep.country} (template={rep.template_timestamp})")
     print(f"Mapped attributes:   {len(rep.mapped_attributes)}")
     print(f"Unmapped attributes: {len(rep.unmapped_catalog_attributes)}")
+    if rep.skipped_items:
+        print(f"Skipped items:       {rep.skipped_items} (not listed in {rep.country})")
     if rep.unmapped_catalog_attributes:
         print("  " + ", ".join(rep.unmapped_catalog_attributes))
     if rep.missing_required_attributes:
@@ -101,7 +103,8 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         allow_errors=args.force,
         profile=prof,
     )
-    print(f"Compiled {res.row_count} SKU(s) for {res.country} -> {res.output_path}")
+    skip_note = f" (skipped {res.skipped_items} not in {res.country})" if res.skipped_items else ""
+    print(f"Compiled {res.row_count} SKU(s) for {res.country}{skip_note} -> {res.output_path}")
     for iss in res.issues:
         print(f"  [{iss.severity.upper()}:{iss.code}] {iss.sku} ({iss.attribute}): {iss.message}")
     return 0
