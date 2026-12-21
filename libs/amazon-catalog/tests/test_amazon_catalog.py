@@ -1552,8 +1552,8 @@ def test_compile_and_diff_filter_items_by_marketplace_presence(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("pid_type", "pid_val", "expected_severity", "expected_code"),
     [
-        ("ean", "3760354999999", "error", "PARENT_HAS_GTIN"),
-        ("gtin", "3760354999999", "error", "PARENT_HAS_GTIN"),
+        ("ean", "1234567890123", "error", "PARENT_HAS_GTIN"),
+        ("gtin", "1234567890123", "error", "PARENT_HAS_GTIN"),
         ("asin", "B0TEST1234", "warning", "PARENT_HAS_PRODUCT_ID"),
     ],
 )
@@ -1582,42 +1582,706 @@ def test_validator_flags_product_id_on_variation_parent(
     assert matches[0].severity == expected_severity
 
 
-def test_validator_catches_as3_size_parent_size_and_incomplete_epr(tmp_path: Path) -> None:
-    tpl = _make_feed256_template(tmp_path / "tpl.xlsm")
+def _make_conditional_rules_template(path: Path) -> Path:
+    """Create a feedType=256 template with embedded for_maxf*, req_tog*, and dependent DVs."""
+    mkt = "marketplace_id=A1805IZSGTT6HS"
+    aliases = [
+        {
+            "attribute": "::record_action",
+            "aliases": {
+                "Bewerken (gedeeltelijke update)": "partial_update",
+                "Aanmaken of vervangen (volledige update)": "full_update",
+            },
+        },
+        {
+            "attribute": f"parentage_level[{mkt}]#1.value",
+            "aliases": {"Ouder": "parent", "Kind": "child"},
+        },
+        {"attribute": "variation_theme#1.name", "aliases": {"MAAT": "SIZE"}},
+        {
+            "attribute": f"apparel_size[{mkt}]#1.size_system",
+            "aliases": {"DE/NL/SE/PL": "as3", "FR/ES": "as4"},
+        },
+        {
+            "attribute": f"apparel_size[{mkt}]#1.size_class",
+            "aliases": {"Alfabetisch": "alpha"},
+        },
+        {
+            "attribute": f"apparel_size[{mkt}]#1.size",
+            "aliases": {"XXS (2x_s)": "2x_s", "XXS (xx_s)": "xx_s", "M (m)": "m"},
+        },
+        {
+            "attribute": f"apparel_size[{mkt}]#1.height_type",
+            "aliases": {"Regular": "regular"},
+        },
+    ]
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-20T19:00:00Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"UNDERPANTS").decode(),
+        "attributeSettings": base64.b64encode(json.dumps(aliases).encode()).decode(),
+    }).replace("&", "&amp;")
+
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Type", "product_type#1.value"),
+        ("C", "Action", "::record_action"),
+        ("D", "Parentage", f"parentage_level[{mkt}]#1.value"),
+        ("E", "Parent", f"child_parent_sku_relationship[{mkt}]#1.parent_sku"),
+        ("F", "Theme", "variation_theme#1.name"),
+        ("G", "Age", f"age_range_description[{mkt}][language_tag=nl_NL]#1.value"),
+        ("H", "SizeSys", f"apparel_size[{mkt}]#1.size_system"),
+        ("I", "SizeCls", f"apparel_size[{mkt}]#1.size_class"),
+        ("J", "Size", f"apparel_size[{mkt}]#1.size"),
+        ("K", "Height", f"apparel_size[{mkt}]#1.height_type"),
+        ("L", "EprMain", f"epr_product_packaging[{mkt}]#1.main_material"),
+        ("M", "EprGran", f"epr_product_packaging[{mkt}]#1.granular_materials#1.granular_material"),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+
+    dv_formula = (
+        'IF(NOT(ISERROR(INDIRECT('
+        'IF(ISNUMBER(VALUE(LEFT(B7,1))),"_","")&amp;'
+        'SUBSTITUTE(SUBSTITUTE(B7,"-","_")," ","")&amp;'
+        '"apparel_sizemarketplace_idA1805IZSGTT6HS1.size_system."&amp;'
+        "VLOOKUP(H7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".age_range_description.value."&amp;'
+        "VLOOKUP(G7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".apparel_sizemarketplace_idA1805IZSGTT6HS1.size_class."&amp;'
+        "VLOOKUP(I7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".apparel_sizemarketplace_idA1805IZSGTT6HS1.size"))),'
+        'INDIRECT('
+        'IF(ISNUMBER(VALUE(LEFT(B7,1))),"_","")&amp;'
+        'SUBSTITUTE(SUBSTITUTE(B7,"-","_")," ","")&amp;'
+        '"apparel_sizemarketplace_idA1805IZSGTT6HS1.size_system."&amp;'
+        "VLOOKUP(H7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".age_range_description.value."&amp;'
+        "VLOOKUP(G7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".apparel_sizemarketplace_idA1805IZSGTT6HS1.size_class."&amp;'
+        "VLOOKUP(I7,'Dropdown Lists'!$A$1:$B$100,2,FALSE)&amp;"
+        '".apparel_sizemarketplace_idA1805IZSGTT6HS1.size"),"")'
+    )
+    sheet1_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        f'<row r="4">{r4}</row><row r="5">{r5}</row>'
+        "</sheetData>"
+        '<conditionalFormatting sqref="K7:K1048576">'
+        '<cfRule type="expression" priority="1">'
+        "<formula>IF(PTList0,for_maxfPTList0apparel_size1.height_type,0)</formula>"
+        "</cfRule>"
+        '<cfRule type="expression" priority="2">'
+        "<formula>IF(PTList1,for_maxfPTList1apparel_size1.height_type,0)</formula>"
+        "</cfRule></conditionalFormatting>"
+        '<conditionalFormatting sqref="M7:M1048576">'
+        '<cfRule type="expression" priority="3">'
+        "<formula>IF(PTList0,req_togPTList0epr1.granular_material,0)</formula>"
+        "</cfRule></conditionalFormatting>"
+        '<dataValidations count="1">'
+        f'<dataValidation type="list" sqref="J7:J1048576"><formula1>{dv_formula}</formula1>'
+        "</dataValidation></dataValidations>"
+        "</worksheet>"
+    )
+    cond_sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>CONDITION_LIST_1</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>CONDITION_LIST_2</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>CONDITION_LIST_3</t></is></c>'
+        "</row>"
+        '<row r="2">'
+        '<c r="A2" t="inlineStr"><is><t>DE/NL/SE/PL</t></is></c>'
+        '<c r="B2" t="inlineStr"><is><t>Volwassene</t></is></c>'
+        '<c r="C2" t="inlineStr"><is><t>Alfabetisch</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    dd_sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1">'
+        '<c r="A1" t="inlineStr"><is><t>DE/NL/SE/PL</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>DENLSEPL</t></is></c>'
+        "</row>"
+        '<row r="2">'
+        '<c r="A2" t="inlineStr"><is><t>Volwassene</t></is></c>'
+        '<c r="B2" t="inlineStr"><is><t>Volwassene</t></is></c>'
+        "</row>"
+        '<row r="3">'
+        '<c r="A3" t="inlineStr"><is><t>Alfabetisch</t></is></c>'
+        '<c r="B3" t="inlineStr"><is><t>Alfabetisch</t></is></c>'
+        "</row>"
+        '<row r="4"><c r="D4" t="inlineStr"><is><t>XXS (xx_s)</t></is></c></row>'
+        '<row r="5"><c r="D5" t="inlineStr"><is><t>M (m)</t></is></c></row>'
+        "</sheetData></worksheet>"
+    )
+    for_maxf_formula = (
+        "AND(OR("
+        "IF(COUNTIF(CONDITION_LIST_1,Sjabloon!$H1)&gt;0,FALSE,TRUE),"
+        "IF(COUNTIF(CONDITION_LIST_2,Sjabloon!$G1)&gt;0,FALSE,TRUE),"
+        "IF(COUNTIF(CONDITION_LIST_3,Sjabloon!$I1)&gt;0,FALSE,TRUE)"
+        '),Sjabloon!$B1&lt;&gt;"")'
+    )
+    dd_range_name = (
+        "UNDERPANTSapparel_sizemarketplace_idA1805IZSGTT6HS1.size_system.DENLSEPL."
+        "age_range_description.value.Volwassene."
+        "apparel_sizemarketplace_idA1805IZSGTT6HS1.size_class.Alfabetisch."
+        "apparel_sizemarketplace_idA1805IZSGTT6HS1.size"
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<sheets>"
+        '<sheet name="Sjabloon" sheetId="1" r:id="rId1"/>'
+        '<sheet name="Conditions List" sheetId="2" state="hidden" r:id="rId2"/>'
+        '<sheet name="Dropdown Lists" sheetId="3" state="hidden" r:id="rId3"/>'
+        "</sheets>"
+        "<definedNames>"
+        '<definedName name="PTList0">Sjabloon!$B1="UNDERPANTS"</definedName>'
+        '<definedName name="PTList1">Sjabloon!$B1="SWIMWEAR"</definedName>'
+        f'<definedName name="for_maxfPTList0apparel_size1.height_type">{for_maxf_formula}'
+        "</definedName>"
+        '<definedName name="for_maxfPTList1apparel_size1.height_type">TRUE</definedName>'
+        '<definedName name="req_togPTList0epr1.granular_material">'
+        'AND(Sjabloon!$B1&lt;&gt;"",OR((Sjabloon!$L1&lt;&gt;"")))</definedName>'
+        f'<definedName name="{dd_range_name}">\'Dropdown Lists\'!$D$4:$D$5</definedName>'
+        "</definedNames>"
+        "</workbook>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Default Extension="rels" ContentType="{_REL_CT}"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{_WB_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_WS_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet2.xml" ContentType="{_WS_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet3.xml" ContentType="{_WS_CT}"/>'
+            "</Types>",
+        )
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{_WS_REL}" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{_WS_REL}" Target="worksheets/sheet2.xml"/>'
+            f'<Relationship Id="rId3" Type="{_WS_REL}" Target="worksheets/sheet3.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", cond_sheet_xml)
+        zf.writestr("xl/worksheets/sheet3.xml", dd_sheet_xml)
+    return path
+
+
+def test_embedded_ooxml_conditional_rules_and_exclude_prefix(tmp_path: Path) -> None:
+    tpl = _make_conditional_rules_template(tmp_path / "nl_cond.xlsm")
     schema = load_template_schema(tpl)
+    assert len(schema.conditional_rules.forbidden_rules) == 2
+    assert len(schema.conditional_rules.required_together_rules) == 1
+    assert len(schema.conditional_rules.dependent_dropdowns) == 1
+
     rows: list[dict[str, ScalarValue]] = [
+        # Variation parent carrying size field -> PARENT_HAS_SIZE_FIELD error
         {
             "contribution_sku#1.value": "PARENT-1",
-            "product_type#1.value": "SANITARY_NAPKIN",
+            "product_type#1.value": "UNDERPANTS",
+            "::record_action": "partial_update",
             "parentage_level#1.value": "parent",
             "variation_theme#1.name": "SIZE",
             "apparel_size#1.height_type": "regular",
         },
+        # Dependent dropdown violation (2x_s rejected when Volwassene+as3+alpha allows only xx_s/m)
+        # + req_tog violation (epr main_material without granular_material)
         {
-            "contribution_sku#1.value": "CHILD-1",
-            "product_type#1.value": "SANITARY_NAPKIN",
+            "contribution_sku#1.value": "CHILD-BAD-ENUM-EPR",
+            "product_type#1.value": "UNDERPANTS",
+            "::record_action": "partial_update",
             "parentage_level#1.value": "child",
             "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
             "variation_theme#1.name": "SIZE",
+            "age_range_description#1.value": "Volwassene",
             "apparel_size#1.size_system": "as3",
-            "apparel_size#1.body_type": "regular",
+            "apparel_size#1.size_class": "alpha",
             "apparel_size#1.size": "2x_s",
+            "apparel_size#1.height_type": "regular",
             "epr_product_packaging#1.main_material": "plastic",
         },
+        # for_maxf violation: Kind is NOT in Volwassene -> height_type disallowed (ERROR)
         {
-            "contribution_sku#1.value": "CHILD-OK",
-            "product_type#1.value": "SANITARY_NAPKIN",
+            "contribution_sku#1.value": "CHILD-FORBIDDEN-ERR",
+            "product_type#1.value": "UNDERPANTS",
+            "::record_action": "partial_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+            "variation_theme#1.name": "SIZE",
+            "age_range_description#1.value": "Kind",
+            "apparel_size#1.size_system": "as3",
+            "apparel_size#1.size_class": "alpha",
+            "apparel_size#1.size": "m",
+            "apparel_size#1.height_type": "regular",
+        },
+        # for_maxf with omitted age_range_description in partial_update -> WARNING (not error)
+        {
+            "contribution_sku#1.value": "CHILD-FORBIDDEN-WARN",
+            "product_type#1.value": "UNDERPANTS",
+            "::record_action": "partial_update",
             "parentage_level#1.value": "child",
             "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
             "variation_theme#1.name": "SIZE",
             "apparel_size#1.size_system": "as3",
+            "apparel_size#1.size_class": "alpha",
             "apparel_size#1.size": "xx_s",
+            "apparel_size#1.height_type": "regular",
+        },
+        # Completely valid row: Volwassene + as3 + alpha + xx_s + regular + complete EPR
+        {
+            "contribution_sku#1.value": "CHILD-OK",
+            "product_type#1.value": "UNDERPANTS",
+            "::record_action": "partial_update",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+            "variation_theme#1.name": "SIZE",
+            "age_range_description#1.value": "Volwassene",
+            "apparel_size#1.size_system": "as3",
+            "apparel_size#1.size_class": "alpha",
+            "apparel_size#1.size": "xx_s",
+            "apparel_size#1.height_type": "regular",
+            "epr_product_packaging#1.main_material": "plastic",
+            "epr_product_packaging#1.granular_materials#1.granular_material": "ldpe",
         },
     ]
     issues = validate_rows(rows, schema)
-    codes_by_sku = {(i.sku, i.code) for i in issues if i.severity == "error"}
-    assert ("PARENT-1", "PARENT_HAS_SIZE_FIELD") in codes_by_sku
-    assert ("CHILD-1", "AS3_DISALLOWED_SIZE_SUBFIELD") in codes_by_sku
-    assert ("CHILD-1", "AS3_INVALID_ALPHA_SIZE") in codes_by_sku
-    assert ("CHILD-1", "INCOMPLETE_EPR_PACKAGING") in codes_by_sku
-    assert not any(sku == "CHILD-OK" for sku, _ in codes_by_sku)
+    by_sku_code = {(i.sku, i.code): i.severity for i in issues}
+    assert by_sku_code["PARENT-1", "PARENT_HAS_SIZE_FIELD"] == "error"
+    assert by_sku_code["CHILD-BAD-ENUM-EPR", "DEPENDENT_ENUM_VALUE"] == "error"
+    assert by_sku_code["CHILD-BAD-ENUM-EPR", "CONDITIONAL_REQUIRED_FIELD"] == "error"
+    assert ("CHILD-BAD-ENUM-EPR", "CONDITIONAL_FORBIDDEN_FIELD") not in by_sku_code
+    assert by_sku_code["CHILD-FORBIDDEN-ERR", "CONDITIONAL_FORBIDDEN_FIELD"] == "error"
+    assert by_sku_code["CHILD-FORBIDDEN-WARN", "CONDITIONAL_FORBIDDEN_FIELD"] == "warning"
+    assert not any(sku == "CHILD-OK" for sku, _ in by_sku_code)
+
+    # --exclude-prefix strips apparel_size# and epr_product_packaging# cleanly without touching SKU
+    cat = Catalog(
+        name="excl",
+        items=[
+            ProductItem(
+                sku="SKU-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "apparel_size#1.size_system": "as3",
+                    "apparel_size#1.size_class": "alpha",
+                    "apparel_size#1.size": "2x_s",
+                    "epr_product_packaging#1.main_material": "plastic",
+                },
+                marketplaces={"NL": {"age_range_description#1.value": "Volwassene"}},
+            ),
+        ],
+    )
+    assert any(
+        i.code == "DEPENDENT_ENUM_VALUE"
+        for i in diff_catalog_vs_template(cat, tpl).issues
+    )
+    clean_diff = diff_catalog_vs_template(
+        cat,
+        tpl,
+        exclude_prefixes=("apparel_size#", "epr_product_packaging#", "contribution_sku#"),
+    )
+    assert not [i for i in clean_diff.issues if i.severity == "error"]
+    out = tmp_path / "nl_excl.xlsm"
+    res = compile_to_template(
+        cat,
+        tpl,
+        out,
+        exclude_prefixes=("apparel_size#", "epr_product_packaging#"),
+    )
+    assert res.row_count == 1
+    reimp = import_workbook(out).catalog.items[0]
+    assert reimp.sku == "SKU-1"
+    assert "apparel_size#1.size" not in reimp.shared
+    assert "epr_product_packaging#1.main_material" not in reimp.shared
+
+    # Protected variation/parentage keys cannot be stripped via --exclude-prefix
+    var_cat = Catalog(
+        name="var",
+        items=[
+            ProductItem(
+                sku="PAR-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "variation_theme#1.name": "SIZE",
+                    "apparel_size#1.height_type": "regular",
+                },
+                marketplaces={"NL": {}},
+            ),
+            ProductItem(
+                sku="CHD-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "PAR-1",
+                    "variation_theme#1.name": "SIZE",
+                },
+                marketplaces={"NL": {}},
+            ),
+        ],
+    )
+    var_diff = diff_catalog_vs_template(
+        var_cat,
+        tpl,
+        exclude_prefixes=("parentage_level#", "child_parent_sku_relationship#", "variation_theme#"),
+    )
+    assert any(i.sku == "PAR-1" and i.code == "PARENT_HAS_SIZE_FIELD" for i in var_diff.issues)
+
+    # CLI --exclude-prefix works end-to-end and rejects empty prefixes
+    cat_json = tmp_path / "excl.json"
+    cat.save_json(cat_json)
+    cli_out = tmp_path / "cli_out.xlsm"
+    assert cli_main(["diff", str(cat_json), str(tpl)]) == 1
+    assert (
+        cli_main([
+            "diff",
+            str(cat_json),
+            str(tpl),
+            "--exclude-prefix",
+            "apparel_size#",
+            "--exclude-prefix",
+            "epr_product_packaging#",
+        ])
+        == 0
+    )
+    assert (
+        cli_main([
+            "compile",
+            str(cat_json),
+            str(tpl),
+            "-o",
+            str(cli_out),
+            "--exclude-prefix",
+            "apparel_size#",
+            "--exclude-prefix",
+            "epr_product_packaging#",
+        ])
+        == 0
+    )
+    assert cli_out.exists()
+    assert cli_main(["diff", str(cat_json), str(tpl), "--exclude-prefix", ""]) == 1
+    assert (
+        cli_main(["compile", str(cat_json), str(tpl), "-o", str(cli_out), "--exclude-prefix", " "])
+        == 1
+    )
+
+
+def _make_custom_rule_template(
+    path: Path,
+    *,
+    defined_names_xml: str,
+    cf_xml: str = "",
+    dv_xml: str = "",
+    cond_rows_xml: str = "",
+    dd_rows_xml: str = "",
+    sheet_name: str = "Template",
+) -> Path:
+    """Build a minimal feedType=256 template with custom definedNames, CF, and DV blocks."""
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-20T19:00:00Z",
+        "primaryMarketplaceId": "amzn1.mp.o.A1805IZSGTT6HS",
+        "contentLanguageTag": "nl_NL",
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"UNDERPANTS,SWIMWEAR").decode(),
+        "attributeSettings": base64.b64encode(b"[]").decode(),
+    }).replace("&", "&amp;")
+    cols = [
+        ("A", "SKU", "contribution_sku#1.value"),
+        ("B", "Type", "product_type#1.value"),
+        ("C", "Action", "::record_action"),
+        ("D", "FieldD", "field_d#1.value"),
+        ("E", "FieldE", "field_e#1.value"),
+        ("F", "FieldF", "field_f#1.value"),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    sheet1_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        f'<row r="4">{r4}</row><row r="5">{r5}</row>'
+        f"</sheetData>{cf_xml}{dv_xml}</worksheet>"
+    )
+    cond_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{cond_rows_xml}</sheetData></worksheet>"
+    )
+    dd_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{dd_rows_xml}</sheetData></worksheet>"
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<sheets>"
+        f'<sheet name="{sheet_name}" sheetId="1" r:id="rId1"/>'
+        '<sheet name="Conditions List" sheetId="2" state="hidden" r:id="rId2"/>'
+        '<sheet name="Dropdown Lists" sheetId="3" state="hidden" r:id="rId3"/>'
+        "</sheets>"
+        f"<definedNames>{defined_names_xml}</definedNames>"
+        "</workbook>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Default Extension="rels" ContentType="{_REL_CT}"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{_WB_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_WS_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet2.xml" ContentType="{_WS_CT}"/>'
+            f'<Override PartName="/xl/worksheets/sheet3.xml" ContentType="{_WS_CT}"/>'
+            "</Types>",
+        )
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{_WS_REL}" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{_WS_REL}" Target="worksheets/sheet2.xml"/>'
+            f'<Relationship Id="rId3" Type="{_WS_REL}" Target="worksheets/sheet3.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", cond_xml)
+        zf.writestr("xl/worksheets/sheet3.xml", dd_xml)
+    return path
+
+
+def test_conditional_rules_formula_edge_cases(tmp_path: Path) -> None:
+    deep_parens = "(" * 70 + "TRUE" + ")" * 70
+    tpl = _make_custom_rule_template(
+        tmp_path / "edge.xlsm",
+        defined_names_xml=(
+            '<definedName name="PTList0">=Template!$B1="UNDERPANTS"</definedName>'
+            '<definedName name="PTList1">=Template!$B1="SWIMWEAR"</definedName>'
+            '<definedName name="CL_SPECIAL">\'Conditions List\'!$A$2:$A$3</definedName>'
+            # Unresolved ident must NOT be truthy; AND(unknown, FALSE) -> FALSE; 3-valued logic
+            '<definedName name="for_maxf_ident">UNKNOWN_IDENT</definedName>'
+            '<definedName name="for_maxf_str_cond">AND("nonempty",TRUE)</definedName>'
+            '<definedName name="for_maxf_and_3val">AND(UNKNOWN_IDENT,FALSE)</definedName>'
+            '<definedName name="for_maxf_not_and_3val">NOT(AND(UNKNOWN_IDENT,FALSE))</definedName>'
+            '<definedName name="for_maxf_empty_and">AND()</definedName>'
+            '<definedName name="for_maxf_other_sheet">OtherSheet!$D1="x"</definedName>'
+            f'<definedName name="for_maxf_too_deep">{deep_parens}</definedName>'
+            # Valid formula: leading '=', ISBLANK, 2-arg IF, numeric string, bool=bool, CL_SPECIAL
+            '<definedName name="for_maxf_valid">'
+            '=AND(ISBLANK(Template!$E1),IF(Template!$D1&gt;10,TRUE),TRUE=TRUE,'
+            "COUNTIF(CL_SPECIAL,Template!$F1)&gt;0)"
+            "</definedName>"
+            '<definedName name="for_maxf_swim_only">Template!$D1="99"</definedName>'
+            # req_tog with only product_type reference (no companion in partial_update)
+            '<definedName name="req_tog_pt_only">Template!$B1="UNDERPANTS"</definedName>'
+            # Unresolvable PTList9 guard must fail closed (never fire)
+            '<definedName name="for_maxf_bad_pt">TRUE</definedName>'
+        ),
+        cf_xml=(
+            '<conditionalFormatting sqref="D7:D10 D20">'
+            '<cfRule type="expression" priority="1"><formula>for_maxf_ident</formula></cfRule>'
+            '<cfRule type="expression" priority="2"><formula>for_maxf_str_cond</formula></cfRule>'
+            '<cfRule type="expression" priority="3"><formula>for_maxf_and_3val</formula></cfRule>'
+            '<cfRule type="expression" priority="4"><formula>for_maxf_empty_and</formula></cfRule>'
+            '<cfRule type="expression" priority="5">'
+            "<formula>for_maxf_other_sheet</formula></cfRule>"
+            '<cfRule type="expression" priority="6"><formula>for_maxf_too_deep</formula></cfRule>'
+            # Nested multi-PT IF chain inside a single <formula>: each branch gets its own PTListN
+            '<cfRule type="expression" priority="7">'
+            "<formula>IF(PTList0,for_maxf_valid,IF(PTList1,for_maxf_swim_only,0))</formula>"
+            "</cfRule>"
+            '<cfRule type="expression" priority="8">'
+            "<formula>IF(PTList9,for_maxf_bad_pt,0)</formula></cfRule>"
+            "</conditionalFormatting>"
+            '<conditionalFormatting sqref="E7">'
+            '<cfRule type="expression" priority="9">'
+            "<formula>IF(PTList0,req_tog_pt_only,0)</formula></cfRule>"
+            "</conditionalFormatting>"
+            '<conditionalFormatting sqref="F7">'
+            '<cfRule type="expression" priority="10">'
+            "<formula>IF(PTList1,for_maxf_not_and_3val,0)</formula></cfRule>"
+            "</conditionalFormatting>"
+        ),
+        cond_rows_xml=(
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>Allowed</t></is></c></row>'
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>AlsoAllowed</t></is></c></row>'
+        ),
+    )
+    schema = load_template_schema(tpl)
+    rules_by_name = {r.rule_name: r for r in schema.conditional_rules.forbidden_rules}
+    assert "for_maxf_other_sheet" not in rules_by_name
+    assert "for_maxf_too_deep" not in rules_by_name
+    assert "for_maxf_bad_pt" not in rules_by_name
+    assert "for_maxf_valid" in rules_by_name
+    assert "for_maxf_swim_only" in rules_by_name
+    # Explicitly verify 3-valued AND(None, False) is False (not None)
+    assert rules_by_name["for_maxf_and_3val"].evaluate({}, {}) is False
+    assert rules_by_name["for_maxf_not_and_3val"].evaluate({2: "SWIMWEAR"}, {}) is True
+
+    # partial_update with E omitted: for_maxf_valid warns (missing dep E), req_tog_pt_only warns
+    partial_issues = validate_rows(
+        [
+            {
+                "contribution_sku#1.value": "SKU-P",
+                "product_type#1.value": "UNDERPANTS",
+                "::record_action": "",
+                "field_d#1.value": "15",
+                "field_f#1.value": "allowed",
+            },
+            # UNDERPANTS with field_d="99" must NOT trigger nested PTList1's for_maxf_swim_only
+            {
+                "contribution_sku#1.value": "SKU-UP-99",
+                "product_type#1.value": "UNDERPANTS",
+                "::record_action": "full_update",
+                "field_d#1.value": "99",
+                "field_e#1.value": "present",
+                "field_f#1.value": "allowed",
+            },
+            # SWIMWEAR with field_d="99" MUST trigger nested PTList1's for_maxf_swim_only
+            {
+                "contribution_sku#1.value": "SKU-SWIM-99",
+                "product_type#1.value": "SWIMWEAR",
+                "::record_action": "full_update",
+                "field_d#1.value": "99",
+                "field_e#1.value": "present",
+            },
+        ],
+        schema,
+    )
+    by_sku_code = {(i.sku, i.code): i.severity for i in partial_issues}
+    assert by_sku_code["SKU-P", "CONDITIONAL_FORBIDDEN_FIELD"] == "warning"
+    assert by_sku_code["SKU-P", "CONDITIONAL_REQUIRED_FIELD"] == "warning"
+    assert ("SKU-UP-99", "CONDITIONAL_FORBIDDEN_FIELD") not in by_sku_code
+    assert by_sku_code["SKU-SWIM-99", "CONDITIONAL_FORBIDDEN_FIELD"] == "error"
+
+    # full_update: both escalate to error; SWIMWEAR row does not trigger PTList0 rules
+    full_issues = validate_rows(
+        [
+            {
+                "contribution_sku#1.value": "SKU-F",
+                "product_type#1.value": "UNDERPANTS",
+                "::record_action": "full_update",
+                "field_d#1.value": "15",
+                "field_f#1.value": "allowed",
+            },
+            {
+                "contribution_sku#1.value": "SKU-SWIM",
+                "product_type#1.value": "SWIMWEAR",
+                "::record_action": "full_update",
+                "field_d#1.value": "15",
+                "field_f#1.value": "allowed",
+            },
+        ],
+        schema,
+    )
+    f_codes = {(i.sku, i.code, i.attribute): i.severity for i in full_issues}
+    assert f_codes["SKU-F", "CONDITIONAL_FORBIDDEN_FIELD", "field_d#1.value"] == "error"
+    assert f_codes["SKU-F", "CONDITIONAL_REQUIRED_FIELD", "field_e#1.value"] == "error"
+    assert ("SKU-SWIM", "CONDITIONAL_FORBIDDEN_FIELD", "field_d#1.value") not in f_codes
+    assert ("SKU-SWIM", "CONDITIONAL_REQUIRED_FIELD", "field_e#1.value") not in f_codes
+    # NOT(AND(UNKNOWN_IDENT, FALSE)) fires on field_f under PTList1, proving False != None
+    assert f_codes["SKU-SWIM", "CONDITIONAL_FORBIDDEN_FIELD", "field_f#1.value"] == "error"
+
+
+def test_dependent_dropdown_edge_cases(tmp_path: Path) -> None:
+    # Col D: product-type-only INDIRECT (no VLOOKUP) with full-column $D$1:$D$1048576 range
+    # Col E: VLOOKUP case-insensitive + first-write-wins + horizontal/single-cell range
+    # Col F: higher-priority unparsed INDIRECT aborts attaching rule (must not fall back)
+    dv_d = (
+        'INDIRECT(IF(ISNUMBER(VALUE(LEFT(B7,1))),"_","")&amp;'
+        'SUBSTITUTE(SUBSTITUTE(B7,"-","_")," ","")&amp;".col_d")'
+    )
+    dv_e = (
+        'INDIRECT("tok."&amp;VLOOKUP(D7,\'Dropdown Lists\'!$A$1:$B$10,2,FALSE))'
+    )
+    dv_f = (
+        'IF(NOT(ISERROR(INDIRECT(UNKNOWN_FN(D7)))),INDIRECT(UNKNOWN_FN(D7)),'
+        'INDIRECT("tok."&amp;VLOOKUP(D7,\'Dropdown Lists\'!$A$1:$B$10,2,FALSE)))'
+    )
+    tpl = _make_custom_rule_template(
+        tmp_path / "dd_edge.xlsm",
+        defined_names_xml=(
+            '<definedName name="UNDERPANTS.col_d">\'Dropdown Lists\'!$D$1:$D$1048576</definedName>'
+            '<definedName name="tok.FIRST">\'Dropdown Lists\'!$E$1:$F$1</definedName>'
+        ),
+        dv_xml=(
+            '<dataValidations count="3">'
+            f'<dataValidation type="list" sqref="D7:D100">'
+            f"<formula1>{dv_d}</formula1></dataValidation>"
+            f'<dataValidation type="list" sqref="E7">'
+            f"<formula1>{dv_e}</formula1></dataValidation>"
+            f'<dataValidation type="list" sqref="F7:F10">'
+            f"<formula1>{dv_f}</formula1></dataValidation>"
+            "</dataValidations>"
+        ),
+        dd_rows_xml=(
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>Alpha</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>FIRST</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>Alpha</t></is></c>'
+            '<c r="E1" t="inlineStr"><is><t>One</t></is></c>'
+            '<c r="F1" t="inlineStr"><is><t>Two</t></is></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" t="inlineStr"><is><t>alpha</t></is></c>'
+            '<c r="B2" t="inlineStr"><is><t>SECOND_IGNORED</t></is></c>'
+            "</row>"
+        ),
+    )
+    schema = load_template_schema(tpl)
+    dep = schema.conditional_rules.dependent_dropdowns
+    assert 4 in dep  # Col D: PT-only INDIRECT without VLOOKUP
+    assert 5 in dep  # Col E: single-cell sqref + horizontal range + case-insensitive lookup
+    assert 6 not in dep  # Col F: unparsed higher-priority INDIRECT aborted attaching rule
+
+    issues = validate_rows(
+        [
+            {
+                "contribution_sku#1.value": "SKU-OK",
+                "product_type#1.value": "UNDERPANTS",
+                "field_d#1.value": "Alpha",
+                "field_e#1.value": "Two",
+                "field_f#1.value": "Anything",
+            },
+            {
+                "contribution_sku#1.value": "SKU-BAD",
+                "product_type#1.value": "UNDERPANTS",
+                "field_d#1.value": "alpha",  # case mismatch vs 'Alpha' in col D; VLOOKUP matches
+                "field_e#1.value": "Three",  # not in ('One', 'Two')
+                "field_f#1.value": "Anything",
+            },
+        ],
+        schema,
+    )
+    assert not [i for i in issues if i.sku == "SKU-OK" and i.code == "DEPENDENT_ENUM_VALUE"]
+    bad_attrs = {
+        i.attribute
+        for i in issues
+        if i.sku == "SKU-BAD" and i.code == "DEPENDENT_ENUM_VALUE"
+    }
+    assert bad_attrs == {"field_d#1.value", "field_e#1.value"}

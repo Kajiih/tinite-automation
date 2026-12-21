@@ -67,11 +67,28 @@ def _load_optional_profile(raw: str | None) -> CatalogProfile | None:
     return load_profile(Path(raw))
 
 
+def _parse_exclude_prefixes(raw_prefixes: list[str] | None) -> tuple[str, ...]:
+    if raw_prefixes is None or not raw_prefixes:
+        return ()
+    cleaned: list[str] = []
+    for raw in raw_prefixes:
+        val = raw.strip()
+        if not val:
+            msg = "--exclude-prefix cannot be empty."
+            raise ValueError(msg)
+        cleaned.append(val)
+    return tuple(cleaned)
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
     cat = Catalog.load_json(Path(args.catalog))
     prof = _load_optional_profile(args.profile)
     rep = diff_catalog_vs_template(
-        cat, Path(args.template), record_action=args.action, profile=prof
+        cat,
+        Path(args.template),
+        record_action=args.action,
+        profile=prof,
+        exclude_prefixes=_parse_exclude_prefixes(args.exclude_prefix),
     )
     print(f"Target: {rep.country} (template={rep.template_timestamp})")
     print(f"Mapped attributes:   {len(rep.mapped_attributes)}")
@@ -102,6 +119,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         record_action=args.action,
         allow_errors=args.force,
         profile=prof,
+        exclude_prefixes=_parse_exclude_prefixes(args.exclude_prefix),
     )
     skip_note = f" (skipped {res.skipped_items} not in {res.country})" if res.skipped_items else ""
     print(f"Compiled {res.row_count} SKU(s) for {res.country}{skip_note} -> {res.output_path}")
@@ -171,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         "--action", default="partial_update", choices=("partial_update", "full_update")
     )
     p_diff.add_argument("--profile", help="Optional declarative product-line profile JSON.")
+    p_diff.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Omit canonical keys with this prefix (repeatable, e.g. 'apparel_size#').",
+    )
     p_diff.set_defaults(func=_cmd_diff)
 
     p_cmp = sub.add_parser("compile", help="Compile canonical JSON into a fresh .xlsm copy.")
@@ -181,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
         "--action", default="partial_update", choices=("partial_update", "full_update")
     )
     p_cmp.add_argument("--profile", help="Optional declarative product-line profile JSON.")
+    p_cmp.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Omit canonical keys with this prefix (repeatable, e.g. 'apparel_size#').",
+    )
     p_cmp.add_argument("--force", action="store_true", help="Write even with validation errors.")
     p_cmp.set_defaults(func=_cmd_compile)
 

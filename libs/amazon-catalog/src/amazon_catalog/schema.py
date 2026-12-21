@@ -15,7 +15,9 @@ from amazon_catalog.ooxml import (
     read_shared_strings,
     read_sheet_rows,
     read_strict_list_columns,
+    read_xml,
 )
+from amazon_catalog.rules import TemplateConditionalRules, load_conditional_rules
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -166,6 +168,7 @@ class TemplateSchema:
     columns_by_canonical: dict[str, ColumnDef]
     is_macro_content_type: bool
     has_vba: bool
+    conditional_rules: TemplateConditionalRules = field(default_factory=TemplateConditionalRules)
 
     def localize(self, canonical_key: str, *, value: str | float | bool) -> str | float:
         """Translate a canonical value into the target template's exact cell representation."""
@@ -321,12 +324,13 @@ def _load_feed256_schema(
     data_sheet: SheetEntry,
     header_rows: dict[int, dict[int, str]],
     *,
+    settings: dict[str, str],
     req_map: dict[str, str],
     strict_list_cols: frozenset[int] | None,
+    conditional_rules: TemplateConditionalRules,
     is_macro_ct: bool,
     has_vba: bool,
 ) -> TemplateSchema:
-    settings = _parse_row1_settings(header_rows.get(1, {}))
     label_row = int(settings.get("labelRow", "4"))
     attribute_row = int(settings.get("attributeRow", "5"))
     data_row = int(settings.get("dataRow", "7"))
@@ -369,6 +373,7 @@ def _load_feed256_schema(
         columns_by_canonical=by_can,
         is_macro_content_type=is_macro_ct,
         has_vba=has_vba,
+        conditional_rules=conditional_rules,
     )
 
 
@@ -426,7 +431,8 @@ def load_template_schema(path: Path) -> TemplateSchema:
         ct_xml = zf.read("[Content_Types].xml").decode("utf-8", errors="replace")
         is_macro_ct = "macroEnabled" in ct_xml
 
-        sheets = list_sheets(zf)
+        wb_xml = read_xml(zf, "xl/workbook.xml")
+        sheets = list_sheets(zf, wb_xml=wb_xml)
         data_sheet = _find_sheet(sheets, _DATA_SHEET_NAMES, exact=True)
         if data_sheet is None:
             sheet_names = [s.name for s in sheets]
@@ -434,18 +440,31 @@ def load_template_schema(path: Path) -> TemplateSchema:
             raise ValueError(msg)
 
         sst = read_shared_strings(zf)
-        header_rows = read_sheet_rows(zf, data_sheet.zip_path, shared_strings=sst, max_row=6)
+        sh_xml = read_xml(zf, data_sheet.zip_path)
+        header_rows = read_sheet_rows(
+            zf, data_sheet.zip_path, shared_strings=sst, max_row=6, sh_xml=sh_xml
+        )
         r1_a1 = header_rows.get(1, {}).get(1, "")
 
         if r1_a1.startswith("settings="):
-            req_map = _parse_required_map(zf, sheets, sst)
-            strict_list_cols = read_strict_list_columns(zf, data_sheet.zip_path)
+            settings = _parse_row1_settings(header_rows.get(1, {}))
+            data_row = int(settings.get("dataRow", "7"))
             return _load_feed256_schema(
                 path,
                 data_sheet,
                 header_rows,
-                req_map=req_map,
-                strict_list_cols=strict_list_cols,
+                settings=settings,
+                req_map=_parse_required_map(zf, sheets, sst),
+                strict_list_cols=read_strict_list_columns(zf, data_sheet.zip_path, sh_xml=sh_xml),
+                conditional_rules=load_conditional_rules(
+                    zf,
+                    sheets,
+                    data_sheet,
+                    sst,
+                    data_row=data_row,
+                    wb_xml=wb_xml,
+                    sh_xml=sh_xml,
+                ),
                 is_macro_ct=is_macro_ct,
                 has_vba=has_vba,
             )

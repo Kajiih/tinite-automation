@@ -671,50 +671,168 @@ def _check_variation_siblings(resolved_rows: list[dict[str, ScalarValue]]) -> li
     return issues
 
 
-def _check_size_and_epr(sku: str, row: dict[str, ScalarValue]) -> list[ValidationIssue]:
+_DEDICATED_FORBIDDEN_KEYS: frozenset[str] = frozenset({
+    "fulfillment_availability#1.quantity",
+    "child_parent_sku_relationship#1.parent_sku",
+})
+
+
+def _check_forbidden_rules(
+    sku: str,
+    cells: dict[int, str],
+    schema: TemplateSchema,
+    *,
+    action: str,
+) -> list[ValidationIssue]:
+    rules = schema.conditional_rules
+    pt_col = schema.columns_by_canonical.get("product_type#1.value")
+    pt_col_idx = pt_col.index if pt_col is not None else -1
     issues: list[ValidationIssue] = []
-    for prefix in ("apparel_size#1", "shapewear_size#1"):
-        if str(row.get(f"{prefix}.size_system", "")).strip() == "as3":
-            for sub in ("body_type", "height_type"):
-                key = f"{prefix}.{sub}"
-                if _has_value(row, key):
-                    issues.append(
-                        ValidationIssue(
-                            "error",
-                            "AS3_DISALLOWED_SIZE_SUBFIELD",
-                            sku,
-                            key,
-                            f"{key!r} is disallowed under size_system='as3' (Amazon 90248).",
-                        ),
-                    )
-            if prefix == "apparel_size#1":
-                sz = str(row.get(f"{prefix}.size", "")).strip()
-                if sz in {"2x_s", "2x_l"}:
-                    replacement = "xx_s" if sz == "2x_s" else "xx_l"
-                    issues.append(
-                        ValidationIssue(
-                            "error",
-                            "AS3_INVALID_ALPHA_SIZE",
-                            sku,
-                            f"{prefix}.size",
-                            f"Size {sz!r} is rejected under size_system='as3' (Amazon 90004205); "
-                            f"use {replacement!r}.",
-                        ),
-                    )
-    if _has_value(row, "epr_product_packaging#1.main_material") and not _has_value(
-        row, "epr_product_packaging#1.granular_materials#1.granular_material"
-    ):
-        issues.append(
-            ValidationIssue(
-                "error",
-                "INCOMPLETE_EPR_PACKAGING",
-                sku,
-                "epr_product_packaging#1.main_material",
-                "epr_product_packaging#1.main_material requires granular_materials "
-                "(Amazon 99022); omit main_material or provide granular_materials.",
-            ),
-        )
+
+    for rule in rules.forbidden_rules:
+        if rule.col_index not in cells:
+            continue
+        cdef = schema.columns_by_index.get(rule.col_index)
+        if cdef is None or cdef.canonical_key in _DEDICATED_FORBIDDEN_KEYS:
+            continue
+        if rule.evaluate(cells, rules.condition_lists) is not True:
+            continue
+        missing_deps = [
+            schema.columns_by_index[ci].canonical_key
+            for ci in sorted(rule.referenced_cols)
+            if ci != pt_col_idx and ci not in cells and ci in schema.columns_by_index
+        ]
+        if missing_deps and action != "full_update":
+            dep_list = ", ".join(missing_deps[:5])
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    "CONDITIONAL_FORBIDDEN_FIELD",
+                    sku,
+                    cdef.canonical_key,
+                    f"Template rule {rule.rule_name!r} marks {cdef.canonical_key!r} disallowed "
+                    f"unless context attribute(s) ({dep_list}) satisfy an allowed combination "
+                    f"(Amazon 90248).",
+                ),
+            )
+        else:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "CONDITIONAL_FORBIDDEN_FIELD",
+                    sku,
+                    cdef.canonical_key,
+                    f"{cdef.canonical_key!r} is disallowed by template rule {rule.rule_name!r} "
+                    f"for the row's attribute combination (Amazon 90248).",
+                ),
+            )
     return issues
+
+
+def _check_required_together_rules(
+    sku: str,
+    cells: dict[int, str],
+    schema: TemplateSchema,
+    *,
+    action: str,
+) -> list[ValidationIssue]:
+    rules = schema.conditional_rules
+    pt_col = schema.columns_by_canonical.get("product_type#1.value")
+    pt_col_idx = pt_col.index if pt_col is not None else -1
+    issues: list[ValidationIssue] = []
+    for rule in rules.required_together_rules:
+        if rule.col_index in cells:
+            continue
+        cdef = schema.columns_by_index.get(rule.col_index)
+        if cdef is None or rule.evaluate(cells, rules.condition_lists) is not True:
+            continue
+        has_companion = any(ci != pt_col_idx and ci in cells for ci in rule.referenced_cols)
+        if not has_companion and action != "full_update":
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    "CONDITIONAL_REQUIRED_FIELD",
+                    sku,
+                    cdef.canonical_key,
+                    f"{cdef.canonical_key!r} is conditionally required by template rule "
+                    f"{rule.rule_name!r} without a populated companion in this partial_update "
+                    f"(Amazon 99022).",
+                ),
+            )
+        else:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "CONDITIONAL_REQUIRED_FIELD",
+                    sku,
+                    cdef.canonical_key,
+                    f"{cdef.canonical_key!r} is required by template rule {rule.rule_name!r} "
+                    f"because a companion attribute in its group is populated (Amazon 99022).",
+                ),
+            )
+    return issues
+
+
+def _check_dependent_dropdowns(
+    sku: str,
+    cells: dict[int, str],
+    schema: TemplateSchema,
+    invalid_enum_attrs: set[str],
+) -> list[ValidationIssue]:
+    rules = schema.conditional_rules
+    issues: list[ValidationIssue] = []
+    for col_idx, dep_rule in rules.dependent_dropdowns.items():
+        if col_idx not in cells:
+            continue
+        cdef = schema.columns_by_index.get(col_idx)
+        if cdef is None or cdef.canonical_key in invalid_enum_attrs:
+            continue
+        allowed = dep_rule.resolve_allowed(
+            cells,
+            rules.dropdown_token_map,
+            rules.dropdown_ranges,
+        )
+        if allowed is not None and cells[col_idx] not in allowed:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "DEPENDENT_ENUM_VALUE",
+                    sku,
+                    cdef.canonical_key,
+                    f"Value {cells[col_idx]!r} is not allowed in the context-dependent dropdown "
+                    f"for {cdef.canonical_key!r} (Amazon 90004205; sample valid: "
+                    f"{list(allowed[:8])}).",
+                ),
+            )
+    return issues
+
+
+def _check_conditional_rules(
+    sku: str,
+    row: dict[str, ScalarValue],
+    schema: TemplateSchema,
+    invalid_enum_attrs: set[str],
+) -> list[ValidationIssue]:
+    rules = schema.conditional_rules
+    if not (
+        rules.forbidden_rules
+        or rules.required_together_rules
+        or rules.dependent_dropdowns
+    ):
+        return []
+    cells: dict[int, str] = {}
+    for ckey, val in row.items():
+        cdef = schema.columns_by_canonical.get(ckey)
+        if cdef is not None:
+            sval = str(schema.localize(ckey, value=val)).strip()
+            if sval:
+                cells[cdef.index] = sval
+    action = str(row.get("::record_action") or "partial_update").strip().lower() or "partial_update"
+    return [
+        *_check_forbidden_rules(sku, cells, schema, action=action),
+        *_check_required_together_rules(sku, cells, schema, action=action),
+        *_check_dependent_dropdowns(sku, cells, schema, invalid_enum_attrs),
+    ]
 
 
 def validate_rows(
@@ -771,10 +889,14 @@ def validate_rows(
                 )
         issues.extend(_check_variation(sku, row, parent_themes))
         issues.extend(_check_fulfillment_and_id(sku, row))
-        issues.extend(_check_schema_and_hygiene(sku, row, schema))
+        schema_issues = _check_schema_and_hygiene(sku, row, schema)
+        issues.extend(schema_issues)
         issues.extend(_check_package_weight_and_full_update(sku, row, schema))
         issues.extend(_check_text_and_compliance(sku, row, schema))
-        issues.extend(_check_size_and_epr(sku, row))
+        invalid_enums = {
+            iss.attribute for iss in schema_issues if iss.code == "INVALID_ENUM_VALUE"
+        }
+        issues.extend(_check_conditional_rules(sku, row, schema, invalid_enums))
 
     issues.extend(_check_variation_siblings(resolved_rows))
     return issues

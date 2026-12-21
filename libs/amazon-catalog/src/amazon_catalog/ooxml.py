@@ -65,14 +65,23 @@ class SheetEntry:
     zip_path: str
 
 
-def list_sheets(zf: zipfile.ZipFile) -> list[SheetEntry]:
+def read_xml(zf: zipfile.ZipFile, zip_path: str) -> ET.Element:
+    """Parse an XML member from an open OOXML ZIP archive."""
+    return ET.fromstring(zf.read(zip_path))  # ruff: ignore[suspicious-xml-element-tree-usage]
+
+
+def list_sheets(
+    zf: zipfile.ZipFile,
+    *,
+    wb_xml: ET.Element | None = None,
+) -> list[SheetEntry]:
     """Return ordered worksheet entries with their resolved ZIP paths."""
-    wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))  # ruff: ignore[suspicious-xml-element-tree-usage]
-    rels_xml = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))  # ruff: ignore[suspicious-xml-element-tree-usage]
+    wb_root = read_xml(zf, "xl/workbook.xml") if wb_xml is None else wb_xml
+    rels_xml = read_xml(zf, "xl/_rels/workbook.xml.rels")
     rel_map = {el.attrib["Id"]: el.attrib["Target"] for el in rels_xml}
 
     entries: list[SheetEntry] = []
-    for sh in wb_xml.findall(".//m:sheet", NS):
+    for sh in wb_root.findall(".//m:sheet", NS):
         name = sh.attrib["name"]
         state = sh.attrib.get("state", "visible")
         rid = sh.attrib[f"{{{REL_NS}}}id"]
@@ -99,13 +108,14 @@ def read_sheet_rows(
     *,
     shared_strings: list[str] | None = None,
     max_row: int | None = None,
+    sh_xml: ET.Element | None = None,
 ) -> dict[int, dict[int, str]]:
     """Read non-empty cell strings from a worksheet as `{row_num: {col_idx: value}}`."""
     sst = read_shared_strings(zf) if shared_strings is None else shared_strings
-    sh_xml = ET.fromstring(zf.read(zip_path))  # ruff: ignore[suspicious-xml-element-tree-usage]
+    sh_root = read_xml(zf, zip_path) if sh_xml is None else sh_xml
     rows: dict[int, dict[int, str]] = {}
 
-    for row in sh_xml.findall(".//m:sheetData/m:row", NS):
+    for row in sh_root.findall(".//m:sheetData/m:row", NS):
         rnum = int(row.attrib["r"])
         if max_row is not None and rnum > max_row:
             continue
@@ -130,7 +140,12 @@ def read_sheet_rows(
     return rows
 
 
-def read_strict_list_columns(zf: zipfile.ZipFile, sheet_zip_path: str) -> frozenset[int] | None:
+def read_strict_list_columns(
+    zf: zipfile.ZipFile,
+    sheet_zip_path: str,
+    *,
+    sh_xml: ET.Element | None = None,
+) -> frozenset[int] | None:
     """Return 1-based column indices whose `<dataValidation type="list">` enforces errors.
 
     Amazon `feedType=256` templates set `showErrorMessage="1"` on closed enums (such as
@@ -140,7 +155,7 @@ def read_strict_list_columns(zf: zipfile.ZipFile, sheet_zip_path: str) -> frozen
 
     Returns `None` if the worksheet contains no `<dataValidations>` section at all.
     """
-    root = ET.fromstring(zf.read(sheet_zip_path))  # ruff: ignore[suspicious-xml-element-tree-usage]
+    root = read_xml(zf, sheet_zip_path) if sh_xml is None else sh_xml
     dv_parent = root.find("m:dataValidations", NS)
     if dv_parent is None:
         return None

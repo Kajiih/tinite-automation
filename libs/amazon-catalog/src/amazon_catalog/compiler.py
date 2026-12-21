@@ -12,7 +12,7 @@ from amazon_catalog.validator import validate_rows
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from amazon_catalog.catalog import Catalog, ProductItem
+    from amazon_catalog.catalog import Catalog, ProductItem, ScalarValue
     from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.schema import TemplateSchema
     from amazon_catalog.validator import ValidationIssue
@@ -42,6 +42,33 @@ class CompileResult:
     skipped_items: int = 0
 
 
+_PROTECTED_ROW_KEYS: frozenset[str] = frozenset({
+    "contribution_sku#1.value",
+    "product_type#1.value",
+    "::record_action",
+    "parentage_level#1.value",
+    "child_parent_sku_relationship#1.parent_sku",
+    "child_parent_sku_relationship#1.child_relationship_type",
+    "variation_theme#1.name",
+})
+
+
+def _apply_exclude_prefixes(
+    row: dict[str, ScalarValue],
+    exclude_prefixes: tuple[str, ...],
+) -> dict[str, ScalarValue]:
+    if not exclude_prefixes:
+        return row
+    cleaned = tuple(p.strip() for p in exclude_prefixes if p.strip())
+    if not cleaned:
+        return row
+    return {
+        k: v
+        for k, v in row.items()
+        if k in _PROTECTED_ROW_KEYS or not k.startswith(cleaned)
+    }
+
+
 def _select_marketplace_items(catalog: Catalog, country: str) -> tuple[list[ProductItem], int]:
     """Select items targeting `country` (plus shared-only items with empty `marketplaces`)."""
     target = country.upper()
@@ -64,12 +91,16 @@ def diff_catalog_vs_template(
     *,
     record_action: str = "partial_update",
     profile: CatalogProfile | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
 ) -> DiffReport:
     """Diff a canonical Catalog against a target Amazon template and run pre-upload validation."""
     schema = load_template_schema(template_path)
     selected_items, skipped = _select_marketplace_items(catalog, schema.country)
     resolved_rows = [
-        item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
+        _apply_exclude_prefixes(
+            item.resolved_attributes(schema.country, record_action=record_action, profile=profile),
+            exclude_prefixes,
+        )
         for item in selected_items
     ]
     used_keys = {k for row in resolved_rows for k in row}
@@ -101,6 +132,7 @@ def compile_to_template(
     record_action: str = "partial_update",
     allow_errors: bool = False,
     profile: CatalogProfile | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
 ) -> CompileResult:
     """Compile a canonical Catalog into a fresh Amazon `feedType=256` `.xlsm` copy."""
     schema: TemplateSchema = load_template_schema(template_path)
@@ -110,7 +142,10 @@ def compile_to_template(
 
     selected_items, skipped = _select_marketplace_items(catalog, schema.country)
     resolved_rows = [
-        item.resolved_attributes(schema.country, record_action=record_action, profile=profile)
+        _apply_exclude_prefixes(
+            item.resolved_attributes(schema.country, record_action=record_action, profile=profile),
+            exclude_prefixes,
+        )
         for item in selected_items
     ]
     issues = validate_rows(resolved_rows, schema, profile=profile)
