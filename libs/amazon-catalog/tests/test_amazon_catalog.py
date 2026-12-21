@@ -15,8 +15,16 @@ from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_templat
 from amazon_catalog.importer import import_workbook
 from amazon_catalog.ooxml import read_sheet_rows
 from amazon_catalog.profile import load_profile
-from amazon_catalog.report import ProcessingReport, SkuSubmissionStatus, parse_processing_summary
-from amazon_catalog.schema import is_strictly_required, load_template_schema
+from amazon_catalog.report import (
+    FieldTarget,
+    FindingGroup,
+    ProcessingFinding,
+    ProcessingReport,
+    SkuSubmissionStatus,
+    parse_processing_summary,
+    parse_sku_outcome,
+)
+from amazon_catalog.schema import attribute_group, is_strictly_required, load_template_schema
 from amazon_catalog.validator import validate_rows
 
 if TYPE_CHECKING:
@@ -758,12 +766,18 @@ def test_report_canonicalizes_product_ids_handles_other_errors_and_cli_json(
     assert payload["sku_statuses"][0]["product_id_type"] == "exempt"
     assert payload["sku_statuses"][1]["product_id_value"] == "B000TEST99"
 
-    # Verify CLI human output includes both [exempt] and [asin=B000TEST99]
+    # Verify CLI default output surfaces unexplained ERR-SKU, and --verbose lists all SKUs
     rc_txt = cli_main(["report", str(summary_path)])
     assert rc_txt == 1
     txt_out = capsys.readouterr().out
-    assert "EXEMPT-SKU [exempt]" in txt_out
     assert "ERR-SKU [asin=B000TEST99]" in txt_out
+    assert "EXEMPT-SKU [exempt]" not in txt_out
+
+    rc_verbose = cli_main(["report", "--verbose", str(summary_path)])
+    assert rc_verbose == 1
+    verbose_out = capsys.readouterr().out
+    assert "EXEMPT-SKU [exempt]" in verbose_out
+    assert "ERR-SKU [asin=B000TEST99]" in verbose_out
 
     # Verify has_errors triggers on succeeded_with_other_errors_count even without findings
     other_err_rep = ProcessingReport(
@@ -2290,3 +2304,502 @@ def test_dependent_dropdown_edge_cases(tmp_path: Path) -> None:
         if i.sku == "SKU-BAD" and i.code == "DEPENDENT_ENUM_VALUE"
     }
     assert bad_attrs == {"field_d#1.value", "field_e#1.value"}
+
+
+@pytest.mark.parametrize(
+    ("raw_key", "expected"),
+    [
+        ("apparel_size#1.size_to", "apparel_size"),
+        ("compliance_media[content_type=user_manual]#1.source_location", "compliance_media"),
+        ("epr_product_packaging#1.granular_materials#1.material", "epr_product_packaging"),
+        ("amzn1.volt.ca.product_id_type", "amzn1.volt.ca.product_id_type"),
+        ("amzn1.volt.ca.product_id_value", "amzn1.volt.ca.product_id_value"),
+        ("::record_action", "::record_action"),
+    ],
+)
+def test_attribute_group_preserves_opaque_prefixes(raw_key: str, expected: str) -> None:
+    assert attribute_group(raw_key) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected"),
+    [
+        ("SUCCESS", "succeeded"),
+        ("Succès\xa0!", "succeeded"),
+        ("ERFOLGREICH", "succeeded"),
+        ("COMPLETADO CORRECTAMENTE", "succeeded"),
+        ("OPERAZIONE RIUSCITA", "succeeded"),
+        ("POWODZENIE", "succeeded"),
+        ("SUCCÈS (AUTRE ERREUR)", "succeeded_with_other_errors"),
+        ("ERFOLG (ANDERE FEHLER)", "succeeded_with_other_errors"),
+        ("SUCCES (ANDERE FOUT)", "succeeded_with_other_errors"),
+        ("Succes (ander fout)", "succeeded_with_other_errors"),
+        ("POWODZENIE (INNY BŁĄD)", "succeeded_with_other_errors"),
+        ("FRAMGÅNG (ANNAT FEL)", "succeeded_with_other_errors"),
+        ("SUCCESS (WARNING)", "succeeded"),
+        ("SUCCESS (OTHER WARNINGS)", "succeeded"),
+        ("SUCCÈS (AUTRES AVERTISSEMENTS)", "succeeded"),
+        ("ERFOLG (ANDERE WARNUNGEN)", "succeeded"),
+        ("COMPLETADO CORRECTAMENTE (OTROS ERRORES)", "succeeded_with_other_errors"),
+        ("ERREUR", "failed"),
+        ("FOUT", "failed"),
+        ("BŁĄD", "failed"),
+        ("Incomplete", "failed"),
+        ("NON RIUSCITO", "failed"),
+        ("", "unknown"),
+        ("UNSEEN_LOCALE_TOKEN", "unknown"),
+    ],
+)
+def test_parse_sku_outcome_across_eu_locales(raw_status: str, expected: str) -> None:
+    assert parse_sku_outcome(raw_status) == expected
+
+
+def test_report_value_object_invariants() -> None:
+    with pytest.raises(ValueError, match="canonical_key"):
+        FieldTarget(canonical_key="  ", provenance="cell_submitted")
+    with pytest.raises(ValueError, match="attribute_group"):
+        FindingGroup(
+            disposition="actionable",
+            provenance="unmapped",
+            code="8541",
+            attribute_group="item_name",
+            skus=("S1",),
+            attributes=("item_name#1.value",),
+            raw_count=1,
+            sample_message="conflict",
+        )
+    with pytest.raises(ValueError, match="attribute_group"):
+        FindingGroup(
+            disposition="actionable",
+            provenance="submitted",
+            code="100907",
+            attribute_group=None,
+            skus=("S1",),
+            attributes=(),
+            raw_count=1,
+            sample_message="perm",
+        )
+
+
+def _make_triage_summary_workbook(
+    path: Path,
+    *,
+    mkt_id: str,
+    lang: str,
+    data_rows_xml: str,
+    summary_counts: tuple[int, int, int, int, int],
+    finding_rows: list[tuple[str, str, str, str, str, str]],
+) -> Path:
+    qs = urllib.parse.urlencode({
+        "feedType": "256",
+        "timestamp": "2026-12-21T10:00:00Z",
+        "primaryMarketplaceId": f"amzn1.mp.o.{mkt_id}",
+        "contentLanguageTag": lang,
+        "labelRow": "4",
+        "attributeRow": "5",
+        "dataRow": "7",
+        "ptds": base64.b64encode(b"UNDERPANTS").decode(),
+        "attributeSettings": base64.b64encode(b"[]").decode(),
+    }).replace("&", "&amp;")
+    cols = [
+        ("A", "Status", "::submission_status"),
+        ("B", "Errors", "::number_of_attributes_with_errors"),
+        ("C", "Suggestions", "::number_of_attributes_with_other_suggestions"),
+        ("D", "SKU", "contribution_sku#1.value"),
+        ("E", "Action", "::record_action"),
+        ("F", "SizeSys", f"apparel_size[marketplace_id={mkt_id}]#1.size_system"),
+        ("G", "SizeHt", f"apparel_size[marketplace_id={mkt_id}]#1.height_type"),
+        ("H", "EprMain", f"epr_product_packaging[marketplace_id={mkt_id}]#1.main_material"),
+        (
+            "I",
+            "EprGran",
+            f"epr_product_packaging[marketplace_id={mkt_id}]#1.granular_materials#1.material",
+        ),
+        (
+            "J",
+            "Manual",
+            f"compliance_media[marketplace_id={mkt_id}][content_type=user_manual]#1.source_location",
+        ),
+        (
+            "K",
+            "Warranty",
+            f"compliance_media[marketplace_id={mkt_id}][content_type=warranty]#1.source_location",
+        ),
+    ]
+    r4 = "".join(f'<c r="{c}4" t="inlineStr"><is><t>{lbl}</t></is></c>' for c, lbl, _ in cols)
+    r5 = "".join(f'<c r="{c}5" t="inlineStr"><is><t>{attr}</t></is></c>' for c, _, attr in cols)
+    data_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1"><c r="A1" t="inlineStr"><is><t>settings={qs}</t></is></c></row>'
+        f'<row r="4">{r4}</row><row r="5">{r5}</row>{data_rows_xml}'
+        "</sheetData></worksheet>"
+    )
+    f_xml_rows = [
+        f'<row r="{4 + i}"><c r="E{4 + i}"><v>{cnt}</v></c></row>'
+        for i, cnt in enumerate(summary_counts)
+    ]
+    f_xml_rows.append(
+        '<row r="10"><c r="B10" t="inlineStr"><is><t>#</t></is></c>'
+        '<c r="H10" t="inlineStr"><is><t>SKU</t></is></c></row>'
+    )
+    for idx, (code, cat, store, msg, affected, sku) in enumerate(finding_rows, start=1):
+        rn = 10 + idx
+        f_xml_rows.append(
+            f'<row r="{rn}">'
+            f'<c r="B{rn}"><v>{idx}</v></c>'
+            f'<c r="C{rn}" t="inlineStr"><is><t>{code}</t></is></c>'
+            f'<c r="D{rn}" t="inlineStr"><is><t>{cat}</t></is></c>'
+            f'<c r="E{rn}" t="inlineStr"><is><t>{store}</t></is></c>'
+            f'<c r="F{rn}" t="inlineStr"><is><t>{msg}</t></is></c>'
+            f'<c r="G{rn}" t="inlineStr"><is><t>{affected}</t></is></c>'
+            f'<c r="H{rn}" t="inlineStr"><is><t>{sku}</t></is></c>'
+            "</row>"
+        )
+    sum_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + "".join(f_xml_rows)
+        + "</sheetData></worksheet>"
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<sheets>"
+        '<sheet name="Processing Summary" sheetId="1" r:id="rId1"/>'
+        '<sheet name="Template" sheetId="2" r:id="rId2"/>'
+        "</sheets></workbook>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="{_WS_REL}" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{_WS_REL}" Target="worksheets/sheet2.xml"/>'
+        "</Relationships>"
+    )
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Default Extension="rels" ContentType="{_REL_CT}"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        f'<Override PartName="/xl/workbook.xml" ContentType="{_WB_CT}"/>'
+        f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_WS_CT}"/>'
+        f'<Override PartName="/xl/worksheets/sheet2.xml" ContentType="{_WS_CT}"/>'
+        "</Types>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sum_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", data_xml)
+    return path
+
+
+def test_report_triage_provenance_grouping_and_multifile_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Summary 1 (NL): mixed blocking (submitted vs untouched), actionable (100907 fan-out + 8541
+    # Col-B + header-like A4 label), pending (100521), untouched (90248 on whitespace cell),
+    # and advisory (100540, 100530).
+    nl_path = _make_triage_summary_workbook(
+        tmp_path / "nl_summary.xlsm",
+        mkt_id="A1805IZSGTT6HS",
+        lang="nl_NL",
+        data_rows_xml=(
+            # Row 7: FAILED SKU with epr_main populated (epr_gran blank) and apparel_size blank
+            '<row r="7">'
+            '<c r="A7" t="inlineStr"><is><t>FOUT</t></is></c>'
+            '<c r="B7"><v>2</v></c>'
+            '<c r="D7" t="inlineStr"><is><t>SKU-FAIL</t></is></c>'
+            '<c r="H7" t="inlineStr"><is><t>plastic</t></is></c>'
+            "</row>"
+            # Row 8: SUCCES (ANDERE FOUT) with user_manual populated, warranty blank,
+            # apparel_size whitespace-only (must count as untouched!)
+            '<row r="8">'
+            '<c r="A8" t="inlineStr"><is><t>SUCCES (ANDERE FOUT)</t></is></c>'
+            '<c r="B8"><v>4</v></c>'
+            '<c r="D8" t="inlineStr"><is><t>SKU-OTHER</t></is></c>'
+            '<c r="G8" t="inlineStr"><is><t>   </t></is></c>'
+            '<c r="J8" t="inlineStr"><is><t>https://cdn.example.com/manual.pdf</t></is></c>'
+            "</row>"
+        ),
+        summary_counts=(2, 0, 1, 1, 1),
+        finding_rows=[
+            # Blocking: group_submitted (epr_main populated -> granular missing)
+            ("99022", "Error", "NL", "Missing granular material", "EprGran (I7)", "SKU-FAIL"),
+            # Blocking: collateral untouched apparel_size on failed SKU
+            ("90248", "Error", "NL", "Height disallowed", "SizeHt (G7)", "SKU-FAIL"),
+            # Actionable 100907 fan-out: empty sibling K8 listed BEFORE populated J8
+            ("100907", "Error", "NL", "Warranty msg (empty)", "Warranty (K8)", "SKU-OTHER"),
+            ("100907", "Error", "NL", "User manual perm error", "Manual (J8)", "SKU-OTHER"),
+            # Actionable Col-B unmapped (8541) — must NOT be treated as submitted or untouched!
+            ("8541", "Error", "NL", "Catalog title conflict", "Errors (B8)", "SKU-OTHER"),
+            # Incidental parenthetical (F12) with row >= data_row must NOT misbind column F!
+            ("99999", "Error", "NL", "Bulb socket\nline two", "Socket (F12)", "SKU-OTHER"),
+            # Untouched 90248 on whitespace-only G8
+            ("90248", "Error", "NL", "Height disallowed", "SizeHt (G8)", "SKU-OTHER"),
+            # Pending 100521 async review on succeeded SKU
+            ("100521", "Error", "NL", "48h compliance review", "Errors (B8)", "SKU-OTHER"),
+            # Plural warning category ("Warnings") must still classify as advisory
+            ("100540", "Warnings", "NL", "Doc rejected warning", "Errors (B8)", "SKU-OTHER"),
+        ],
+    )
+    rep_nl = parse_processing_summary(nl_path)
+    assert rep_nl.has_actionable_errors is True
+
+    by_key = {
+        (g.disposition, g.provenance, g.code, g.attribute_group): g
+        for g in rep_nl.grouped_findings
+    }
+    assert ("blocking", "submitted", "99022", "epr_product_packaging") in by_key
+    assert ("blocking", "untouched", "90248", "apparel_size") in by_key
+    # Blocking submitted sorts before blocking untouched
+    blocking_provs = [g.provenance for g in rep_nl.grouped_findings if g.disposition == "blocking"]
+    assert blocking_provs == ["submitted", "untouched"]
+
+    # 100907 collapsed 2 rows -> 1 actionable|submitted group preferring cell_submitted J8
+    g_100907 = by_key["actionable", "submitted", "100907", "compliance_media"]
+    assert g_100907.raw_count == 2
+    assert g_100907.skus == ("SKU-OTHER",)
+    assert g_100907.attributes[0].endswith("user_manual]#1.source_location")
+    assert g_100907.sample_message == "User manual perm error"
+
+    assert ("actionable", "unmapped", "8541", None) in by_key
+    assert ("actionable", "unmapped", "99999", None) in by_key
+    assert ("pending", "unmapped", "100521", None) in by_key
+    assert ("untouched", "untouched", "90248", "apparel_size") in by_key
+    assert ("advisory", "unmapped", "100540", None) in by_key
+
+    # Verify full --json triage contract on populated NL report
+    assert cli_main(["report", "--json", str(nl_path)]) == 1
+    nl_json = json.loads(capsys.readouterr().out)
+    assert nl_json["has_actionable_errors"] is True
+    assert nl_json["has_unexplained_summary_errors"] is False
+    assert nl_json["unexplained_error_skus"] == []
+    assert any(
+        f["code"] == "100907"
+        and f["disposition"] == "actionable"
+        and f["provenance"] == "submitted"
+        and f["target"]["provenance"] == "cell_submitted"
+        for f in nl_json["findings"]
+    )
+    assert any(
+        g["code"] == "100907"
+        and g["disposition"] == "actionable"
+        and g["attribute_group"] == "compliance_media"
+        and g["raw_count"] == 2
+        for g in nl_json["grouped_findings"]
+    )
+    # Multi-line sample_message collapses cleanly onto a single line in CLI text output
+    assert cli_main(["report", str(nl_path)]) == 1
+    nl_txt = capsys.readouterr().out
+    assert "Bulb socket line two" in nl_txt
+
+    # Summary 2 (PL): ONLY untouched + pending + advisory -> has_actionable_errors=False
+    pl_path = _make_triage_summary_workbook(
+        tmp_path / "pl_clean.xlsm",
+        mkt_id="A1C3SOZRARQ6R3",
+        lang="pl_PL",
+        data_rows_xml=(
+            '<row r="7">'
+            '<c r="A7" t="inlineStr"><is><t>POWODZENIE (INNY BŁĄD)</t></is></c>'
+            '<c r="B7"><v>1</v></c>'
+            '<c r="D7" t="inlineStr"><is><t>SKU-PL</t></is></c>'
+            "</row>"
+        ),
+        summary_counts=(1, 0, 1, 0, 1),
+        finding_rows=[
+            ("99022", "Error", "PL", "Untouched size", "SizeHt (G7)", "SKU-PL"),
+            ("100521", "Error", "PL", "48h review", "Errors (B7)", "SKU-PL"),
+            ("100530", "Warning", "PL", "PL EPR reminder", "Errors (B7)", "SKU-PL"),
+        ],
+    )
+    rep_pl = parse_processing_summary(pl_path)
+    assert rep_pl.has_errors is True
+    assert rep_pl.has_actionable_errors is False
+    assert cli_main(["report", str(pl_path)]) == 0
+    pl_out = capsys.readouterr().out
+    assert "[UNTOUCHED | untouched] 99022" in pl_out
+    assert "[PENDING | unmapped] 100521" in pl_out
+    assert "[ADVISORY | unmapped] 100530" in pl_out
+
+    # Multi-file CLI prints consolidated table + [NL] actionable rollup; --json fails loudly
+    assert cli_main(["report", str(pl_path), str(nl_path)]) == 1
+    multi_out = capsys.readouterr().out
+    assert "Batch Summary (2 report(s)):" in multi_out
+    assert "pl_clean.xlsm" in multi_out
+    assert "nl_summary.xlsm" in multi_out
+    assert "[NL] [BLOCKING | submitted] 99022" in multi_out
+    assert "[NL] [ACTIONABLE | submitted] 100907" in multi_out
+
+    assert cli_main(["report", "--json", str(pl_path), str(nl_path)]) == 1
+    assert "--json supports a single summary file" in capsys.readouterr().err
+    assert cli_main(["report", "--verbose", str(pl_path), str(nl_path)]) == 1
+    assert "--verbose supports a single summary file" in capsys.readouterr().err
+
+
+def test_report_duplicate_skus_and_guarded_unknown_status(tmp_path: Path) -> None:
+    # Duplicate SKU: row 7 failed, row 8 succeeded -> exact row matching + worst-case fallback
+    rep_dup = ProcessingReport(
+        path=tmp_path / "dup.xlsm",
+        country="FR",
+        timestamp="",
+        processed_count=2,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=1,
+        warnings_count=0,
+        sku_statuses=(
+            SkuSubmissionStatus("DUP-1", "ERREUR", 1, 0, row_num=7),
+            SkuSubmissionStatus("DUP-1", "SUCCÈS (AUTRE ERREUR)", 1, 0, row_num=8),
+        ),
+        findings=(
+            ProcessingFinding(
+                code="90220",
+                severity="error",
+                raw_category="Error",
+                store="FR",
+                sku="DUP-1",
+                affected_field="Weight (F7)",
+                message="row 7 failed",
+                target=FieldTarget("item_weight#1.value", "untouched"),
+                row_num=7,
+            ),
+            ProcessingFinding(
+                code="90248",
+                severity="error",
+                raw_category="Error",
+                store="FR",
+                sku="DUP-1",
+                affected_field="Size (G8)",
+                message="row 8 untouched",
+                target=FieldTarget("apparel_size#1.height_type", "untouched"),
+                row_num=8,
+            ),
+            # Unmatched row_num=None on duplicate SKU picks worst-case outcome (failed -> blocking)
+            ProcessingFinding(
+                code="8541",
+                severity="error",
+                raw_category="Error",
+                store="FR",
+                sku="DUP-1",
+                affected_field="Errors (B1)",
+                message="unmatched row",
+            ),
+        ),
+    )
+    disps = {(g.code, g.disposition) for g in rep_dup.grouped_findings}
+    assert ("90220", "blocking") in disps
+    assert ("90248", "untouched") in disps
+    assert ("8541", "blocking") in disps
+
+    # Guarded unknown status cross-check: upgrades ONLY when has_summary_sheet=True & failed_count=0
+    finding = ProcessingFinding(
+        code="90248",
+        severity="error",
+        raw_category="Error",
+        store="IE",
+        sku="S1",
+        affected_field="Size (G7)",
+        message="untouched",
+        target=FieldTarget("apparel_size#1.height_type", "untouched"),
+        row_num=7,
+    )
+    rep_with_sheet = ProcessingReport(
+        path=tmp_path / "ie.xlsm",
+        country="IE",
+        timestamp="",
+        processed_count=1,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(SkuSubmissionStatus("S1", "BRAND_NEW_OK_LOCALE", 1, 0, row_num=7),),
+        findings=(finding,),
+        has_summary_sheet=True,
+    )
+    assert rep_with_sheet.unknown_status_values == ("BRAND_NEW_OK_LOCALE",)
+    assert rep_with_sheet.grouped_findings[0].disposition == "untouched"
+
+    rep_no_sheet = ProcessingReport(
+        path=tmp_path / "ie_nosheet.xlsm",
+        country="IE",
+        timestamp="",
+        processed_count=1,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(SkuSubmissionStatus("S1", "BRAND_NEW_OK_LOCALE", 1, 0, row_num=7),),
+        findings=(finding,),
+        has_summary_sheet=False,
+    )
+    assert rep_no_sheet.grouped_findings[0].disposition == "blocking"
+
+    # Summary failed_count > 0 must stay actionable even when unrelated untouched finding exists
+    rep_masked_fail = ProcessingReport(
+        path=tmp_path / "masked.xlsm",
+        country="PL",
+        timestamp="",
+        processed_count=2,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=1,
+        warnings_count=0,
+        sku_statuses=(SkuSubmissionStatus("S1", "POWODZENIE (INNY BŁĄD)", 1, 0, row_num=7),),
+        findings=(finding,),
+        has_summary_sheet=True,
+    )
+    assert rep_masked_fail.has_unexplained_summary_errors is True
+    assert rep_masked_fail.has_actionable_errors is True
+
+    # Duplicate SKU: row 7 failed with 0 findings must NOT be masked by row 8's untouched finding
+    rep_dup_unexp = ProcessingReport(
+        path=tmp_path / "dup_unexp.xlsm",
+        country="FR",
+        timestamp="",
+        processed_count=2,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=1,
+        failed_count=1,
+        warnings_count=0,
+        sku_statuses=(
+            SkuSubmissionStatus("DUP-1", "ERREUR", 1, 0, row_num=7),
+            SkuSubmissionStatus("DUP-1", "SUCCÈS (AUTRE ERREUR)", 1, 0, row_num=8),
+        ),
+        findings=(
+            ProcessingFinding(
+                code="90248",
+                severity="error",
+                raw_category="Error",
+                store="FR",
+                sku="DUP-1",
+                affected_field="Size (G8)",
+                message="row 8 untouched",
+                target=FieldTarget("apparel_size#1.height_type", "untouched"),
+                row_num=8,
+            ),
+        ),
+    )
+    assert [s.row_num for s in rep_dup_unexp.unexplained_error_skus] == [7]
+    assert rep_dup_unexp.has_actionable_errors is True
+
+    # Unresolved unknown status with error_count=0 and no findings must fail closed (not exit 0)
+    rep_unknown_zero = ProcessingReport(
+        path=tmp_path / "unk0.xlsm",
+        country="IE",
+        timestamp="",
+        processed_count=1,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=0,
+        failed_count=1,
+        warnings_count=0,
+        sku_statuses=(SkuSubmissionStatus("S-UNK", "UNSEEN_FAIL_STATUS", 0, 0, row_num=7),),
+        findings=(),
+        has_summary_sheet=False,
+    )
+    assert [s.sku for s in rep_unknown_zero.unexplained_error_skus] == ["S-UNK"]
+    assert rep_unknown_zero.has_actionable_errors is True

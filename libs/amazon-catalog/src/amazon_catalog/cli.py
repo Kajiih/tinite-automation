@@ -18,6 +18,11 @@ from amazon_catalog.schema import load_template_schema
 
 if TYPE_CHECKING:
     from amazon_catalog.profile import CatalogProfile
+    from amazon_catalog.report import FindingGroup, ProcessingReport, SkuSubmissionStatus
+
+_MAX_SAMPLE_SKUS = 3
+_MAX_SAMPLE_ATTRS = 3
+_MAX_SAMPLE_MSG_CHARS = 160
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -128,34 +133,166 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_report(args: argparse.Namespace) -> int:
-    rep = parse_processing_summary(Path(args.summary))
-    if args.json:
-        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
-        return 1 if rep.has_errors else 0
+def _format_sku_id_tag(st: SkuSubmissionStatus) -> str:
+    if st.product_id_value:
+        return f" [{st.product_id_type or 'ID'}={st.product_id_value}]"
+    if st.product_id_type:
+        return f" [{st.product_id_type}]"
+    return ""
 
+
+def _format_group_line(grp: FindingGroup, *, market_tag: str = "") -> str:
+    label = grp.attribute_group if grp.attribute_group is not None else "(unmapped)"
+    sku_preview = ", ".join(grp.skus[:_MAX_SAMPLE_SKUS])
+    if len(grp.skus) > _MAX_SAMPLE_SKUS:
+        sku_preview += f", +{len(grp.skus) - _MAX_SAMPLE_SKUS} more"
+    attr_note = ""
+    if grp.attributes and (len(grp.attributes) > 1 or grp.attributes[0] != label):
+        shown = ", ".join(grp.attributes[:_MAX_SAMPLE_ATTRS])
+        if len(grp.attributes) > _MAX_SAMPLE_ATTRS:
+            shown += f", +{len(grp.attributes) - _MAX_SAMPLE_ATTRS} more"
+        attr_note = f" -> {shown}"
+    msg = " ".join(grp.sample_message.split())
+    if len(msg) > _MAX_SAMPLE_MSG_CHARS:
+        msg = msg[: _MAX_SAMPLE_MSG_CHARS - 3].rstrip() + "..."
+    prefix = f"[{market_tag}] " if market_tag else ""
+    base = (
+        f"  {prefix}[{grp.disposition.upper()} | {grp.provenance}] "
+        f"{grp.code} | {label} ({len(grp.skus)} SKU(s), {grp.raw_count} row(s))"
+        f"{attr_note} [{sku_preview}]"
+    )
+    return f"{base}: {msg}" if msg else base
+
+
+def _print_verbose_details(rep: ProcessingReport) -> None:
+    print(f"SKU Statuses ({len(rep.sku_statuses)}):")
+    for st in rep.sku_statuses:
+        print(
+            f"  SKU {st.sku}{_format_sku_id_tag(st)}: status={st.status!r} "
+            f"(outcome={st.outcome}, errors={st.error_count}, "
+            f"suggestions={st.suggestion_count})"
+        )
+    if rep.findings:
+        print(f"Raw Findings ({len(rep.findings)}):")
+        for f in rep.findings:
+            print(f"  [{f.severity.upper()}:{f.code}] {f.sku} ({f.affected_field}): {f.message}")
+
+
+def _print_single_report(rep: ProcessingReport, *, verbose: bool) -> None:
     print(f"Summary:   {rep.path.name} ({rep.country}, {rep.timestamp or 'n/a'})")
     print(
         f"Counts:    processed={rep.processed_count}, succeeded={rep.succeeded_count}, "
         f"other_errors={rep.succeeded_with_other_errors_count}, "
         f"failed={rep.failed_count}, warnings={rep.warnings_count}"
     )
-    for st in rep.sku_statuses:
-        if st.product_id_value:
-            id_tag = f" [{st.product_id_type or 'ID'}={st.product_id_value}]"
-        elif st.product_id_type:
-            id_tag = f" [{st.product_id_type}]"
-        else:
-            id_tag = ""
+    if rep.unknown_status_values:
+        unknown = ", ".join(repr(s) for s in rep.unknown_status_values)
+        print(f"Warning:   unrecognized ::submission_status value(s): {unknown}")
+
+    groups = rep.grouped_findings
+    if groups:
+        disp_counts = {
+            d: sum(1 for g in groups if g.disposition == d)
+            for d in ("blocking", "actionable", "pending", "untouched", "advisory")
+        }
         print(
-            f"  SKU {st.sku}{id_tag}: status={st.status!r} "
-            f"(errors={st.error_count}, suggestions={st.suggestion_count})"
+            "Triage:    "
+            + ", ".join(f"{k}={v}" for k, v in disp_counts.items())
+            + " (groups)"
         )
-    if rep.findings:
-        print(f"Findings ({len(rep.findings)}):")
-        for f in rep.findings:
-            print(f"  [{f.severity.upper()}:{f.code}] {f.sku} ({f.affected_field}): {f.message}")
-    return 1 if rep.has_errors else 0
+        for grp in groups:
+            print(_format_group_line(grp))
+
+    unexplained = rep.unexplained_error_skus
+    if unexplained:
+        print(f"Unexplained errored SKUs ({len(unexplained)} with no error findings):")
+        for st in unexplained:
+            print(
+                f"  [UNEXPLAINED] SKU {st.sku}{_format_sku_id_tag(st)}: "
+                f"status={st.status!r} (errors={st.error_count}, suggestions={st.suggestion_count})"
+            )
+    if rep.has_unexplained_summary_errors:
+        print(
+            "  [UNEXPLAINED] Summary counts report failed/other_errors without matching "
+            "error findings; inspect the workbook directly."
+        )
+
+    if verbose:
+        _print_verbose_details(rep)
+
+
+def _print_multi_report(reports: list[ProcessingReport]) -> bool:
+    print(f"Batch Summary ({len(reports)} report(s)):")
+    header = (
+        f"  {'CC':3s} | {'Proc':>4s} | {'OK':>4s} | {'Oth':>4s} | {'Fail':>4s} | "
+        f"{'Blk':>3s} | {'Act':>3s} | {'Pnd':>3s} | {'Unt':>3s} | {'Adv':>3s} | File"
+    )
+    print(header)
+    actionable_lines: list[str] = []
+    any_actionable = False
+    for rep in reports:
+        groups = rep.grouped_findings
+        unexplained = rep.unexplained_error_skus
+        has_unexplained_summary = rep.has_unexplained_summary_errors
+        c = {
+            d: sum(1 for g in groups if g.disposition == d)
+            for d in ("blocking", "actionable", "pending", "untouched", "advisory")
+        }
+        print(
+            f"  {rep.country:3s} | {rep.processed_count:4d} | {rep.succeeded_count:4d} | "
+            f"{rep.succeeded_with_other_errors_count:4d} | {rep.failed_count:4d} | "
+            f"{c['blocking']:3d} | {c['actionable']:3d} | {c['pending']:3d} | "
+            f"{c['untouched']:3d} | {c['advisory']:3d} | {rep.path.name}"
+        )
+        if c["blocking"] or c["actionable"] or unexplained or has_unexplained_summary:
+            any_actionable = True
+        if rep.unknown_status_values:
+            unknown = ", ".join(repr(s) for s in rep.unknown_status_values)
+            actionable_lines.append(
+                f"  [{rep.country}] [WARNING] unrecognized ::submission_status: {unknown}"
+            )
+        actionable_lines.extend(
+            _format_group_line(grp, market_tag=rep.country)
+            for grp in groups
+            if grp.disposition in {"blocking", "actionable"}
+        )
+        actionable_lines.extend(
+            f"  [{rep.country}] [UNEXPLAINED] SKU {st.sku}{_format_sku_id_tag(st)}: "
+            f"status={st.status!r} (errors={st.error_count})"
+            for st in unexplained
+        )
+        if has_unexplained_summary:
+            actionable_lines.append(
+                f"  [{rep.country}] [UNEXPLAINED] {rep.path.name}: "
+                "summary counts report failed/other_errors without matching error findings."
+            )
+
+    if actionable_lines:
+        print("\nBlocking / Actionable / Unexplained Findings:")
+        for line in actionable_lines:
+            print(line)
+    return any_actionable
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.summaries]
+    if args.json and len(paths) > 1:
+        msg = "--json supports a single summary file at a time."
+        raise ValueError(msg)
+    if args.verbose and len(paths) > 1:
+        msg = "--verbose supports a single summary file at a time."
+        raise ValueError(msg)
+
+    reports = [parse_processing_summary(p) for p in paths]
+    if args.json:
+        payload = reports[0].to_dict()
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if payload["has_actionable_errors"] else 0
+
+    if len(reports) == 1:
+        _print_single_report(reports[0], verbose=bool(args.verbose))
+        return 1 if reports[0].has_actionable_errors else 0
+    return 1 if _print_multi_report(reports) else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -214,9 +351,22 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--force", action="store_true", help="Write even with validation errors.")
     p_cmp.set_defaults(func=_cmd_compile)
 
-    p_rep = sub.add_parser("report", help="Parse an Amazon Seller Central Processing Summary.")
-    p_rep.add_argument("summary", help="Path to Seller Central processing summary .xlsm/.xlsx.")
-    p_rep.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_rep = sub.add_parser("report", help="Parse one or more Amazon Processing Summaries.")
+    p_rep.add_argument(
+        "summaries",
+        nargs="+",
+        help="Path(s) to Seller Central processing summary .xlsm/.xlsx file(s).",
+    )
+    p_rep.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured JSON (single summary file only).",
+    )
+    p_rep.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Include full per-SKU status rows and raw finding lines (single-file text mode).",
+    )
     p_rep.set_defaults(func=_cmd_report)
 
     args = parser.parse_args(argv)

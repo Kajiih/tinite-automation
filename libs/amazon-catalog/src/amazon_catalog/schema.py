@@ -47,6 +47,7 @@ _DEFINITIONS_HINTS = (
 )
 
 _MKT_LANG_TAG_RE = re.compile(r"\[(?:marketplace_id|language_tag|content_language)=[^\]]+\]")
+_ATTR_GROUP_SEP_RE = re.compile(r"[\[#.]")
 
 MARKETPLACE_ID_TO_COUNTRY: dict[str, str] = {
     "A13V1IB3VIYZZH": "FR",
@@ -65,6 +66,21 @@ MARKETPLACE_ID_TO_COUNTRY: dict[str, str] = {
 def normalize_attr_key(raw_attr: str) -> str:
     """Strip marketplace_id / language_tag / content_language qualifiers from a Row-5 path."""
     return _MKT_LANG_TAG_RE.sub("", raw_attr.strip())
+
+
+def attribute_group(canonical_key: str) -> str:
+    """Return the root attribute family for a canonical Amazon Row-5 key.
+
+    Preserves opaque `amzn1.*` and `::*` metadata identifiers intact; otherwise strips
+    instance numbers, qualifiers, and subfield paths (e.g. `apparel_size#1.size_to` ->
+    `apparel_size`, `compliance_media[content_type=user_manual]#1.source_location` ->
+    `compliance_media`).
+    """
+    clean = canonical_key.strip()
+    if not clean or clean.startswith(("amzn1.", "::")):
+        return clean
+    m = _ATTR_GROUP_SEP_RE.search(clean)
+    return clean[: m.start()] if m is not None else clean
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,11 @@ class ColumnDef:
     required: str = ""
     aliases: AliasTable = field(default_factory=AliasTable)
     strict_enum: bool = False
+
+    @property
+    def attribute_group(self) -> str:
+        """Root attribute family for this column's canonical key."""
+        return attribute_group(self.canonical_key)
 
     @property
     def is_required(self) -> bool:
