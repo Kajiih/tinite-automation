@@ -81,6 +81,8 @@ _SUCCESS_BASES: frozenset[str] = frozenset({
     "framgång",
     "framgang",
     "lyckades",
+    "slutförd",
+    "slutford",
     "geslaagd",
 })
 

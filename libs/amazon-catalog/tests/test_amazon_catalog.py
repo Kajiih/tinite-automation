@@ -2330,6 +2330,7 @@ def test_attribute_group_preserves_opaque_prefixes(raw_key: str, expected: str) 
         ("COMPLETADO CORRECTAMENTE", "succeeded"),
         ("OPERAZIONE RIUSCITA", "succeeded"),
         ("POWODZENIE", "succeeded"),
+        ("SLUTFÖRD", "succeeded"),
         ("SUCCÈS (AUTRE ERREUR)", "succeeded_with_other_errors"),
         ("ERFOLG (ANDERE FEHLER)", "succeeded_with_other_errors"),
         ("SUCCES (ANDERE FOUT)", "succeeded_with_other_errors"),
@@ -2806,3 +2807,39 @@ def test_report_duplicate_skus_and_guarded_unknown_status(tmp_path: Path) -> Non
     )
     assert [s.sku for s in rep_unknown_zero.unexplained_error_skus] == ["S-UNK"]
     assert rep_unknown_zero.has_actionable_errors is True
+
+
+@pytest.mark.parametrize(
+    ("title", "brand", "expect_error"),
+    [
+        ("AcmeBrand", "AcmeBrand", True),
+        ("AcmeBrand (Black, M)", "AcmeBrand", True),
+        ("AcmeBrand - (Black, M)", "AcmeBrand", True),
+        ("(Black, M)", "AcmeBrand", True),
+        ("Soft Pads", "AcmeBrand", False),
+        ("AcmeBrand Cotton Briefs (Black, M)", "AcmeBrand", False),
+    ],
+)
+def test_validator_catches_brand_only_titles(
+    tmp_path: Path,
+    title: str,
+    brand: str,
+    expect_error: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+) -> None:
+    tpl = _make_feed256_template(tmp_path / "tpl.xlsm")
+    schema = load_template_schema(tpl)
+    issues = validate_rows(
+        [
+            {
+                "contribution_sku#1.value": "SKU-T",
+                "product_type#1.value": "SANITARY_NAPKIN",
+                "brand#1.value": brand,
+                "item_name#1.value": title,
+            },
+        ],
+        schema,
+    )
+    matches = [i for i in issues if i.code == "TITLE_IS_BRAND_ONLY"]
+    assert bool(matches) is expect_error
+    if matches:
+        assert matches[0].severity == "error"

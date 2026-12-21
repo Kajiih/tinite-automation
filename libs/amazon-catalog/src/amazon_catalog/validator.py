@@ -35,6 +35,7 @@ _MIN_FULL_UPDATE_COLS = 20
 _MAX_TITLE_HARD = 200
 _MAX_TITLE_MODULAR = 75
 _MAX_HIGHLIGHT = 125
+_TRAILING_VARIANT_PAREN_RE = re.compile(r"\s*\([^()]+\)\s*$")
 _MAX_BACKEND_KEYWORD_BYTES = 249
 _MIN_TLD_LEN = 2
 # Bare measurement without a size token: multi-letter units (case-insensitive) or lowercase
@@ -469,6 +470,16 @@ def _check_package_weight_and_full_update(
     return issues
 
 
+def _title_core_without_variant(title: str) -> str:
+    core = title.strip()
+    while True:
+        stripped = _TRAILING_VARIANT_PAREN_RE.sub("", core).strip()
+        if stripped == core:
+            break
+        core = stripped
+    return core.rstrip(" -\u2013\u2014|:,/").strip()
+
+
 def _check_titles(
     sku: str,
     row: dict[str, ScalarValue],
@@ -482,6 +493,18 @@ def _check_titles(
     highlight_active = bool(highlight.strip()) and (
         "title_differentiation#1.value" in schema.columns_by_canonical
     )
+    clean_title = title.strip()
+    if clean_title:
+        brand = str(row.get("brand#1.value", "")).strip()
+        core = _title_core_without_variant(clean_title)
+        if not core or (brand and core.casefold() == brand.casefold()):
+            msg = (
+                f"Title {clean_title!r} has no product description beyond brand/variant "
+                "(likely over-truncated; triggers Amazon 100239)."
+            )
+            issues.append(
+                ValidationIssue("error", "TITLE_IS_BRAND_ONLY", sku, "item_name#1.value", msg),
+            )
 
     if len(title) > _MAX_TITLE_HARD:
         msg = f"Title is {len(title)} chars (hard Amazon limit is {_MAX_TITLE_HARD})."
