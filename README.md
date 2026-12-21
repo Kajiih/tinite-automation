@@ -59,15 +59,22 @@ tinite-automation/
     │   └── tests/
     │       └── test_invoice_downloader.py
     │
-    └── image-renamer/              # Pure ASIN Image Duplicator & Renamer Engine
-        ├── pyproject.toml          # Independent package
-        ├── src/image_renamer/
-        │   ├── __init__.py
-        │   └── engine.py
-        ├── tests/
-        │   └── test_image_renamer.py
-        └── example_data/
-            └── sample_asins.txt
+    ├── image-renamer/              # Pure ASIN Image Duplicator & Renamer Engine
+    │   ├── pyproject.toml          # Independent package
+    │   ├── src/image_renamer/
+    │   │   ├── __init__.py
+    │   │   └── engine.py
+    │   ├── tests/
+    │   │   └── test_image_renamer.py
+    │   └── example_data/
+    │       └── sample_asins.txt
+    │
+    └── amazon-catalog/             # Canonical Amazon EU Catalog Compiler & Validator
+        ├── README.md               # FeedType=256 OOXML anatomy, conditional rules, CLI
+        ├── pyproject.toml          # Independent pure-Python package
+        ├── src/amazon_catalog/     # ooxml, schema, rules, catalog, profile, validator, compiler, importer, report, cli
+        └── tests/
+            └── test_amazon_catalog.py
 ```
 
 ---
@@ -111,4 +118,7 @@ uv run --package image-renamer duplicate-images \
   --asins "libs/image-renamer/example_data/sample_asins.txt" \
   --output "output_images" \
   --hardlinks
+
+# Amazon EU Catalog Compiler & Validator (see libs/amazon-catalog/README.md):
+uv run amazon-catalog inspect "path/to/blank_template.xlsm"
 ```
