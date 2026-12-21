@@ -1,17 +1,4 @@
-"""Parser and evaluator for Amazon feedType=256 embedded OOXML conditional rules.
-
-Amazon Seller Central `feedType=256` `.xlsm` templates embed three machine-readable
-validation rule layers inside `xl/workbook.xml`, `Conditions List`, `Dropdown Lists`,
-and the data worksheet's `<conditionalFormatting>` / `<dataValidations>` blocks:
-
-1. `for_maxf*` defined names: CNF boolean formulas expressing when an attribute is
-   forbidden (`maxItems: 0`, Amazon error `90248`) given sibling row values.
-2. `req_tog*` defined names: boolean formulas expressing when a sibling attribute in
-   a compound group becomes required (`minItems: 1`, Amazon error `99022`).
-3. Dependent `<dataValidation type="list">` `INDIRECT(...)` cascades: context-specific
-   allowed enum sets in `Dropdown Lists` (e.g. `size_system + gender + age + size_class`
-   -> valid `apparel_size#1.size` subset, catching Amazon error `90004205`).
-"""
+"""Parser and evaluator for embedded `feedType=256` OOXML conditional rules (see README.md)."""
 
 from __future__ import annotations
 

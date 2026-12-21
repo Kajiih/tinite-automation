@@ -1,11 +1,4 @@
-"""Low-level OOXML reader and byte-preserving surgical writer for Amazon .xlsm/.xlsx workbooks.
-
-Only `<row r=">=data_row">` inside `<sheetData>` of the target data worksheet is
-rewritten. Every other ZIP entry (`[Content_Types].xml`, hidden sheets, styles,
-VBA/drawings) and every surrounding worksheet block (`conditionalFormatting`,
-`dataValidations`, `mergeCells`, `extLst`, header rows 1..data_row-1) is copied
-byte-for-byte from the untouched source template.
-"""
+"""OOXML reader and byte-preserving surgical writer for Amazon workbooks (see README.md)."""
 
 from __future__ import annotations
 
@@ -146,14 +139,9 @@ def read_strict_list_columns(
     *,
     sh_xml: ET.Element | None = None,
 ) -> frozenset[int] | None:
-    """Return 1-based column indices whose `<dataValidation type="list">` enforces errors.
+    """Return 1-based column indices with strict list validation (`showErrorMessage="1"`).
 
-    Amazon `feedType=256` templates set `showErrorMessage="1"` on closed enums (such as
-    `variation_theme`, `fulfillment_channel_code`, units, booleans) and omit it on open
-    suggestion/sentinel dropdowns (such as `brand`, `material`, and `our_price`, which has
-    a delete sentinel alias alongside arbitrary numeric prices).
-
-    Returns `None` if the worksheet contains no `<dataValidations>` section at all.
+    Returns `None` if the worksheet contains no `<dataValidations>` section.
     """
     root = read_xml(zf, sheet_zip_path) if sh_xml is None else sh_xml
     dv_parent = root.find("m:dataValidations", NS)
