@@ -1,16 +1,19 @@
-"""Offline self-contained HTML renderer for `CatalogReview` snapshots (pure stdlib)."""
+"""Offline self-contained HTML renderer for `CatalogReview` and `BoardReview` snapshots."""
 
 from __future__ import annotations
 
 import html
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from amazon_catalog.review import amazon_product_url, format_size_label
+from amazon_catalog.review import BoardReview, amazon_product_url, format_size_label
 from amazon_catalog.validator import MAX_BACKEND_KEYWORD_BYTES, MAX_HIGHLIGHT, MAX_TITLE_MODULAR
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from amazon_catalog.review import CatalogReview, MarketReview, ReviewSku, VariationFamily
 
 _JSON_SCRIPT_ESCAPES = str.maketrans({
@@ -20,6 +23,8 @@ _JSON_SCRIPT_ESCAPES = str.maketrans({
     "\u2028": "\\u2028",
     "\u2029": "\\u2029",
 })
+_INTERN_MIN_LEN = 12
+_INTERN_MIN_COUNT = 2
 
 
 def _safe_json_for_script(payload: dict[str, Any]) -> str:
@@ -102,7 +107,6 @@ def _serialize_market(m: MarketReview) -> dict[str, Any]:
         groups = rep.grouped_findings
         rep_data = {
             "file": rep.path.name,
-            "timestamp": rep.timestamp,
             "processed": rep.processed_count,
             "succeeded": rep.succeeded_count,
             "other_errors": rep.succeeded_with_other_errors_count,
@@ -154,19 +158,13 @@ def _serialize_market(m: MarketReview) -> dict[str, Any]:
     }
 
 
-def _build_payload(review: CatalogReview) -> dict[str, Any]:
+def _serialize_catalog(review: CatalogReview) -> dict[str, Any]:
     return {
-        "catalog_name": review.catalog_name,
-        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        "name": review.catalog_name,
         "record_action": review.record_action,
         "profile_name": review.profile_name,
         "exclude_prefixes": list(review.exclude_prefixes),
         "unmatched_inputs": list(review.unmatched_inputs),
-        "limits": {
-            "title_modular": MAX_TITLE_MODULAR,
-            "highlight": MAX_HIGHLIGHT,
-            "backend_keywords_bytes": MAX_BACKEND_KEYWORD_BYTES,
-        },
         "markets": [_serialize_market(m) for m in review.markets],
         "coverage_gaps": [
             {
@@ -176,6 +174,85 @@ def _build_payload(review: CatalogReview) -> dict[str, Any]:
             }
             for g in review.attribute_coverage_gaps
         ],
+    }
+
+
+def _iter_sku_dicts(cat_data: dict[str, Any]) -> list[dict[str, Any]]:
+    skus: list[dict[str, Any]] = []
+    for m in cat_data["markets"]:
+        for fam in m["families"]:
+            if fam["parent"] is not None:
+                skus.append(fam["parent"])
+            skus.extend(fam["children"])
+        skus.extend(m["standalones"])
+    return skus
+
+
+def _map_sku_strings(s: dict[str, Any], fn: Callable[[str], str | int]) -> None:
+    for field in ("title", "highlight", "description", "manual_url"):
+        s[field] = fn(s[field])
+    s["bullets"] = [fn(b) for b in s["bullets"]]
+    for pair in (*s["attrs"], *s["excl_attrs"]):
+        pair[0] = fn(pair[0])
+        pair[1] = fn(pair[1])
+    for item in (*s["val_issues"], *s["rep_findings"]):
+        item["attr"] = fn(item["attr"])
+        item["msg"] = fn(item["msg"])
+
+
+def _map_catalog_strings(
+    catalogs_data: list[dict[str, Any]],
+    fn: Callable[[str], str | int],
+) -> None:
+    for cat in catalogs_data:
+        for gap in cat["coverage_gaps"]:
+            gap["attr"] = fn(gap["attr"])
+        for m in cat["markets"]:
+            for u in m["unscoped_val"]:
+                u["attr"] = fn(u["attr"])
+                u["msg"] = fn(u["msg"])
+            if m["report"] is not None:
+                for g in m["report"]["groups"]:
+                    g["msg"] = fn(g["msg"])
+        for s in _iter_sku_dicts(cat):
+            _map_sku_strings(s, fn)
+
+
+def _intern_catalog_strings(catalogs_data: list[dict[str, Any]]) -> list[str]:
+    counts: Counter[str] = Counter()
+
+    def count_str(val: str) -> str:
+        if len(val) >= _INTERN_MIN_LEN:
+            counts[val] += 1
+        return val
+
+    _map_catalog_strings(catalogs_data, count_str)
+    pool = [
+        s
+        for s, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt >= _INTERN_MIN_COUNT
+    ]
+    if not pool:
+        return []
+    idx = {s: i for i, s in enumerate(pool)}
+    _map_catalog_strings(catalogs_data, lambda val: idx.get(val, val))
+    return pool
+
+
+def _build_board_payload(board: BoardReview) -> dict[str, Any]:
+    catalogs_data = [_serialize_catalog(c) for c in board.catalogs]
+    strings = _intern_catalog_strings(catalogs_data)
+    return {
+        "board_name": board.board_name,
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        "all_countries": list(board.all_countries),
+        "limits": {
+            "title_modular": MAX_TITLE_MODULAR,
+            "highlight": MAX_HIGHLIGHT,
+            "backend_keywords_bytes": MAX_BACKEND_KEYWORD_BYTES,
+        },
+        "strings": strings,
+        "catalogs": catalogs_data,
     }
 
 
@@ -207,6 +284,11 @@ body {
 header { margin-bottom: 1.25rem; }
 h1 { font-size: 1.35rem; margin: 0 0 .35rem; }
 h2 { font-size: 1.05rem; margin: 1.25rem 0 .5rem; }
+h3.cat-heading {
+  font-size: .96rem; margin: 1.1rem 0 .5rem; padding-bottom: .3rem;
+  border-bottom: 1px solid var(--border);
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+}
 .meta { display: flex; flex-wrap: wrap; gap: .5rem 1rem; color: var(--muted); font-size: .88rem; }
 .banner {
   margin: .75rem 0; padding: .6rem .85rem; border-radius: 6px;
@@ -244,6 +326,7 @@ tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
   margin: 1rem 0 .75rem; padding: .6rem .75rem;
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
 }
+.toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; width: 100%; }
 .chips { display: flex; flex-wrap: wrap; gap: .35rem; }
 .chip, .btn {
   border: 1px solid var(--border); background: var(--surface-alt); color: var(--text);
@@ -252,9 +335,10 @@ tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
 .chip[aria-pressed="true"] {
   background: var(--accent); color: #fff; border-color: var(--accent);
 }
+.chip.dimmed { opacity: .45; }
 input[type="search"] {
   padding: .32rem .6rem; border-radius: 6px; border: 1px solid var(--border);
-  background: var(--bg); color: var(--text); min-width: 220px; font-size: .88rem;
+  background: var(--bg); color: var(--text); min-width: 240px; font-size: .88rem;
 }
 label.toggle { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; }
 .count-note { color: var(--muted); font-size: .84rem; margin-left: auto; }
@@ -288,10 +372,20 @@ details.family[open] > summary::before { content: "\\25BC"; }
 }
 .detail-box ul { margin: .25rem 0 0; padding-left: 1.15rem; }
 .detail-box li { margin-bottom: .2rem; }
-.triage-panel {
-  margin: .6rem 0 .85rem; padding: .65rem .8rem; border: 1px solid var(--border);
+details.triage-panel {
+  margin: .6rem 0 .85rem; border: 1px solid var(--border);
   border-radius: 8px; background: var(--surface);
 }
+details.triage-panel > summary {
+  cursor: pointer; padding: .55rem .8rem; list-style: none;
+  display: flex; flex-wrap: wrap; align-items: center; gap: .4rem;
+}
+details.triage-panel[open] > summary { border-bottom: 1px solid var(--border); }
+details.triage-panel > summary::before {
+  content: "\\25B6"; font-size: .7rem; color: var(--muted);
+}
+details.triage-panel[open] > summary::before { content: "\\25BC"; }
+.triage-body { padding: .55rem .8rem; }
 .triage-item {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem;
   padding: .25rem .35rem; border-radius: 4px; cursor: pointer;
@@ -299,6 +393,7 @@ details.family[open] > summary::before { content: "\\25BC"; }
 .triage-item:hover { background: var(--surface-alt); }
 .triage-item.active-filter { outline: 1px solid var(--accent); background: var(--info-bg); }
 .muted { color: var(--muted); }
+.sub-line { color: var(--muted); font-size: .78rem; font-weight: 400; margin-top: .15rem; }
 .zero-cell { background: var(--err-bg); color: var(--err-fg); font-weight: 600; }
 .summary-main { display: flex; flex-direction: column; gap: .2rem; flex: 1; min-width: 0; }
 .summary-top { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
@@ -363,6 +458,49 @@ _JS = """
   var root = document.getElementById("app");
   if (!root) return;
 
+  var STRINGS = DATA.strings || [];
+  function dec(v) { return typeof v === "number" ? STRINGS[v] : v; }
+
+  function hydrateSku(s) {
+    s.title = dec(s.title);
+    s.highlight = dec(s.highlight);
+    s.description = dec(s.description);
+    s.manual_url = dec(s.manual_url);
+    s.bullets = s.bullets.map(dec);
+    s.attrs.forEach(function (p) { p[0] = dec(p[0]); p[1] = dec(p[1]); });
+    s.excl_attrs.forEach(function (p) { p[0] = dec(p[0]); p[1] = dec(p[1]); });
+    s.val_issues.forEach(function (i) { i.attr = dec(i.attr); i.msg = dec(i.msg); });
+    s.rep_findings.forEach(function (f) { f.attr = dec(f.attr); f.msg = dec(f.msg); });
+    s._hay = [s.sku, s.title, s.highlight, s.color, s.size, s.id_val].join(" ").toLowerCase();
+    var codes = s.val_issues.map(function (i) { return i.code; })
+      .concat(s.rep_findings.map(function (f) { return f.code; }));
+    s._codes = codes.join(" ").toLowerCase();
+  }
+
+  function hydrateBoard() {
+    DATA.catalogs.forEach(function (cat) {
+      cat._byCountry = Object.create(null);
+      cat.coverage_gaps.forEach(function (g) { g.attr = dec(g.attr); });
+      cat.markets.forEach(function (m) {
+        cat._byCountry[m.country] = m;
+        m.unscoped_val.forEach(function (u) { u.attr = dec(u.attr); u.msg = dec(u.msg); });
+        if (m.report) {
+          m.report.groups.forEach(function (g) { g.msg = dec(g.msg); });
+        }
+        var all = [];
+        m.families.forEach(function (fam) {
+          if (fam.parent) { hydrateSku(fam.parent); all.push(fam.parent); }
+          fam.children.forEach(function (c) { hydrateSku(c); all.push(c); });
+        });
+        m.standalones.forEach(function (s) { hydrateSku(s); all.push(s); });
+        m._allSkus = all;
+      });
+    });
+  }
+  hydrateBoard();
+
+  var isMulti = DATA.catalogs.length > 1;
+
   function appendChildNode(parent, item) {
     if (item === null || item === undefined || item === false) return;
     parent.appendChild(typeof item === "string" ? document.createTextNode(item) : item);
@@ -395,9 +533,7 @@ _JS = """
     return node;
   }
 
-  function pill(text, cls) {
-    return el("span", { className: "pill " + cls, text: text });
-  }
+  function pill(text, cls) { return el("span", { className: "pill " + cls, text: text }); }
 
   function isSafeHttps(url) {
     return typeof url === "string" && url.indexOf("https://") === 0 && !/\\s/.test(url);
@@ -414,6 +550,13 @@ _JS = """
     return "Unknown status";
   }
 
+  function dispPillClass(disp) {
+    if (disp === "blocking") return "pill-err";
+    if (disp === "actionable") return "pill-warn";
+    if (disp === "pending") return "pill-info";
+    return "pill-muted";
+  }
+
   function skuTableHead() {
     var cols = ["SKU", "Color · Size", "Title & Highlight", "ID", "Status & Findings"];
     return el(
@@ -424,35 +567,372 @@ _JS = """
   }
 
   var state = {
-    marketIdx: 0,
+    activeCatalogIdx: isMulti ? null : 0,
+    activeCountry: DATA.all_countries[0] || "",
     query: "",
     issuesOnly: false,
-    skuFilterSet: null,
-    skuFilterLabel: ""
+    triageFilter: null
   };
-  for (var mi = 0; mi < DATA.markets.length; mi++) {
-    if (DATA.markets[mi].has_issue) { state.marketIdx = mi; break; }
+  for (var ci = 0; ci < DATA.all_countries.length; ci++) {
+    var ccInit = DATA.all_countries[ci];
+    var anyIss = DATA.catalogs.some(function (cat) {
+      var m = cat._byCountry[ccInit];
+      return m && m.has_issue;
+    });
+    if (anyIss) { state.activeCountry = ccInit; break; }
   }
 
+  function activeCatalogIndices() {
+    if (state.activeCatalogIdx !== null) return [state.activeCatalogIdx];
+    return DATA.catalogs.map(function (_, i) { return i; });
+  }
+
+  function skuMatchesFacet(s) {
+    if (state.issuesOnly && !s.has_issue) return false;
+    if (state.query) {
+      var q = state.query;
+      if (s._hay.indexOf(q) === -1 && s._codes.indexOf(q) === -1) return false;
+    }
+    return true;
+  }
+
+  function skuMatchesFilter(s, catIdx) {
+    if (state.triageFilter) {
+      if (state.triageFilter.catalogIdx !== catIdx) return false;
+      if (!state.triageFilter.skus[s.sku]) return false;
+    }
+    return skuMatchesFacet(s);
+  }
+
+  function countMatchesInMarket(cat, cc) {
+    var m = cat._byCountry[cc];
+    if (!m) return 0;
+    var n = 0;
+    for (var i = 0; i < m._allSkus.length; i++) {
+      if (skuMatchesFacet(m._allSkus[i])) n += 1;
+    }
+    return n;
+  }
+
+  var brandMount = el("section", { "aria-label": "Product line overview" });
   var overviewMount = el("section", { "aria-label": "Market overview" });
   var gapsMount = el("section", { "aria-label": "Cross-market coverage gaps" });
   var controlsMount = el("div");
   var marketMount = el("section", { "aria-label": "Market catalog inspector" });
 
+  if (isMulti) root.appendChild(brandMount);
   root.appendChild(overviewMount);
   root.appendChild(gapsMount);
   root.appendChild(controlsMount);
   root.appendChild(marketMount);
 
+  var marketChipsMount = el("div", { className: "chips" });
+  var catalogChipsMount = el("div", { className: "chips" });
+  var searchInput = el("input", {
+    type: "search",
+    placeholder: "Filter SKU, title, ASIN, color, error code...",
+    oninput: function (ev) {
+      state.query = ev.target.value.trim().toLowerCase();
+      renderChips();
+      renderMarket();
+    }
+  });
+  var issuesCheckbox = el("input", {
+    type: "checkbox",
+    onchange: function (ev) {
+      state.issuesOnly = ev.target.checked;
+      renderChips();
+      renderMarket();
+    }
+  });
+  var shownCountEl = el("span", { className: "count-note", id: "shown-count" });
+
+  function initControls() {
+    if (!DATA.all_countries.length) return;
+    var toggleAllBtn = el("button", {
+      type: "button",
+      className: "btn",
+      text: "Expand / Collapse families",
+      onclick: function () {
+        var fams = marketMount.querySelectorAll("details.family");
+        var anyClosed = Array.prototype.some.call(fams, function (d) { return !d.open; });
+        Array.prototype.forEach.call(fams, function (d) { d.open = anyClosed; });
+      }
+    });
+    var issLabel = el(
+      "label",
+      { className: "toggle" },
+      issuesCheckbox,
+      el("span", { text: "Issues only" })
+    );
+    var row1 = el(
+      "div",
+      { className: "toolbar-row" },
+      marketChipsMount,
+      searchInput,
+      issLabel,
+      toggleAllBtn,
+      shownCountEl
+    );
+    var tb = el("div", { className: "toolbar" }, row1);
+    if (isMulti) {
+      tb.appendChild(el("div", { className: "toolbar-row" }, catalogChipsMount));
+    }
+    controlsMount.appendChild(tb);
+  }
+
+  function clearToolbarFilters() {
+    state.query = "";
+    searchInput.value = "";
+    state.issuesOnly = false;
+    issuesCheckbox.checked = false;
+    state.triageFilter = null;
+    renderAll();
+  }
+
+  function appendReportSummaryPills(cell, agg) {
+    var hasUnexp = agg.unexplained > 0;
+    if (agg.failed > 0) {
+      cell.appendChild(pill(plural(agg.failed, "failed SKU", "failed SKUs"), "pill-err"));
+    } else if (!hasUnexp && agg.blocking === 0 && agg.withReports > 0) {
+      cell.appendChild(pill("0 failed SKUs", "pill-ok"));
+    }
+    if (agg.blocking > 0) {
+      cell.appendChild(pill(plural(agg.blocking, "blocking group", "blocking groups"), "pill-err"));
+    }
+    if (hasUnexp) cell.appendChild(pill("Unexplained error", "pill-err"));
+    if (agg.unknown > 0) cell.appendChild(pill("Unknown status", "pill-warn"));
+    if (agg.actionable > 0) {
+      cell.appendChild(
+        pill(plural(agg.actionable, "actionable group", "actionable groups"), "pill-warn")
+      );
+    }
+    if (agg.pending > 0) {
+      cell.appendChild(pill(plural(agg.pending, "pending group", "pending groups"), "pill-info"));
+    }
+    if (agg.untouched > 0) {
+      cell.appendChild(
+        pill(plural(agg.untouched, "untouched group", "untouched groups"), "pill-muted")
+      );
+    }
+  }
+
+  function aggReportStats(markets) {
+    var agg = {
+      withReports: 0, failed: 0, blocking: 0, actionable: 0,
+      pending: 0, untouched: 0, unexplained: 0, unknown: 0
+    };
+    markets.forEach(function (m) {
+      if (!m.report) return;
+      var r = m.report;
+      agg.withReports += 1;
+      agg.failed += r.failed;
+      agg.blocking += r.blocking;
+      agg.actionable += r.actionable;
+      agg.pending += r.pending;
+      agg.untouched += r.untouched;
+      if (r.unexplained_skus.length || r.has_unexplained_summary) agg.unexplained += 1;
+      if (r.unknown_statuses.length) agg.unknown += 1;
+    });
+    return agg;
+  }
+
+  function selectCatalog(idx) {
+    state.activeCatalogIdx = idx;
+    state.triageFilter = null;
+    if (idx !== null) {
+      var cat = DATA.catalogs[idx];
+      if (!cat._byCountry[state.activeCountry] && cat.markets.length) {
+        var firstIss = cat.markets.find(function (m) { return m.has_issue; });
+        state.activeCountry = firstIss ? firstIss.country : cat.markets[0].country;
+      }
+    }
+    renderAll();
+  }
+
+  function renderBrandOverview() {
+    if (!isMulti) return;
+    brandMount.textContent = "";
+    var headers = [
+      "Product Line",
+      "Markets",
+      "Families / SKU-rows",
+      "Titles <=" + DATA.limits.title_modular,
+      "Validation",
+      "Post-Upload Reports"
+    ];
+    var tbody = el("tbody");
+    DATA.catalogs.forEach(function (cat, idx) {
+      var totSkus = 0;
+      var totTitles = 0;
+      var totErr = 0;
+      var totWarn = 0;
+      var withTpl = 0;
+      var maxFams = 0;
+      cat.markets.forEach(function (m) {
+        totSkus += m.total_skus;
+        totTitles += m.titles_ok;
+        totErr += m.val_errors;
+        totWarn += m.val_warnings;
+        if (m.template_name) withTpl += 1;
+        if (m.families.length > maxFams) maxFams = m.families.length;
+      });
+      var subBits = [cat.record_action];
+      if (cat.profile_name) subBits.push(cat.profile_name);
+      if (cat.exclude_prefixes.length) subBits.push("excl: " + cat.exclude_prefixes.join(", "));
+      var nameCell = el(
+        "th",
+        { scope: "row" },
+        el("div", { text: cat.name }),
+        el("div", { className: "sub-line", text: subBits.join(" · ") })
+      );
+      var valCell = el("td");
+      if (totErr > 0) valCell.appendChild(pill(plural(totErr, "error", "errors"), "pill-err"));
+      if (totWarn > 0) {
+        valCell.appendChild(pill(plural(totWarn, "warning", "warnings"), "pill-warn"));
+      }
+      if (totErr === 0 && totWarn === 0) valCell.appendChild(pill("0 issues", "pill-ok"));
+      valCell.appendChild(el("div", {
+        className: "muted",
+        text: withTpl + "/" + cat.markets.length + " templates"
+      }));
+
+      var rAgg = aggReportStats(cat.markets);
+      var repCell = el("td");
+      if (rAgg.withReports === 0) {
+        repCell.appendChild(el("span", { className: "muted", text: "No reports" }));
+      } else {
+        appendReportSummaryPills(repCell, rAgg);
+        repCell.appendChild(el("div", {
+          className: "muted",
+          text: rAgg.withReports + "/" + cat.markets.length + " reports"
+        }));
+      }
+
+      var titCls = totTitles === totSkus ? "pill-ok" : "pill-warn";
+      var tr = el("tr", {
+        className: "clickable-row" + (state.activeCatalogIdx === idx ? " active-market" : ""),
+        onclick: function () { selectCatalog(state.activeCatalogIdx === idx ? null : idx); }
+      },
+        nameCell,
+        el("td", { className: "num", text: String(cat.markets.length) }),
+        el("td", { className: "num", text: maxFams + " / " + totSkus }),
+        el("td", { className: "num" }, pill(totTitles + "/" + totSkus, titCls)),
+        valCell,
+        repCell
+      );
+      tbody.appendChild(tr);
+    });
+    brandMount.appendChild(el("h2", { id: "brand-cap", text: "Product Line Overview" }));
+    var headRow = el("tr", null, headers.map(function (h) {
+      return el("th", { scope: "col", text: h });
+    }));
+    brandMount.appendChild(el("div", {
+      className: "table-wrapper",
+      tabindex: "0",
+      role: "region",
+      "aria-labelledby": "brand-cap"
+    }, el("table", null, el("thead", null, headRow), tbody)));
+  }
+
   function renderOverview() {
     overviewMount.textContent = "";
-    if (!DATA.markets.length) {
+    if (!DATA.all_countries.length) {
       overviewMount.appendChild(
         el("div", { className: "banner", text: "Catalog contains no items." })
       );
       return;
     }
-    var anyRep = DATA.markets.some(function (m) { return !!m.report; });
+    var singleCat = state.activeCatalogIdx !== null ? DATA.catalogs[state.activeCatalogIdx] : null;
+    if (singleCat) {
+      renderSingleCatalogOverview(singleCat);
+      return;
+    }
+    var anyRep = DATA.catalogs.some(function (c) {
+      return c.markets.some(function (m) { return !!m.report; });
+    });
+    var headers = [
+      "Market",
+      "Lines",
+      "SKUs",
+      "Parents / Children",
+      "Titles <=" + DATA.limits.title_modular,
+      "Bullets (sellable)",
+      "GPSR Manual (sellable)",
+      "Validation"
+    ];
+    if (anyRep) headers.push("Post-Upload Reports");
+
+    var tbody = el("tbody");
+    DATA.all_countries.forEach(function (cc) {
+      var mkts = [];
+      DATA.catalogs.forEach(function (c) { if (c._byCountry[cc]) mkts.push(c._byCountry[cc]); });
+      var tot = 0; var par = 0; var chi = 0; var sell = 0;
+      var tit = 0; var bul = 0; var man = 0; var err = 0; var warn = 0; var tplN = 0;
+      mkts.forEach(function (m) {
+        tot += m.total_skus; par += m.parents; chi += m.children; sell += m.sellable;
+        tit += m.titles_ok; bul += m.bullets_ok; man += m.manual_ok;
+        err += m.val_errors; warn += m.val_warnings;
+        if (m.template_name) tplN += 1;
+      });
+      var valCell = el("td");
+      if (err > 0) valCell.appendChild(pill(plural(err, "error", "errors"), "pill-err"));
+      if (warn > 0) valCell.appendChild(pill(plural(warn, "warning", "warnings"), "pill-warn"));
+      if (err === 0 && warn === 0) valCell.appendChild(pill("0 issues", "pill-ok"));
+      valCell.appendChild(
+        el("div", { className: "muted", text: tplN + "/" + mkts.length + " templates" })
+      );
+
+      var bulText = sell > 0 ? (bul + "/" + sell) : "n/a";
+      var manText = sell > 0 ? (man + "/" + sell) : "n/a";
+      var bulCls = sell === 0 ? "pill-muted" : (bul === sell ? "pill-ok" : "pill-warn");
+      var manCls = sell === 0 ? "pill-muted" : (man === sell ? "pill-ok" : "pill-warn");
+      var titCls = tit === tot ? "pill-ok" : "pill-warn";
+      var tr = el("tr", {
+        className: "clickable-row" + (cc === state.activeCountry ? " active-market" : ""),
+        onclick: function () { state.activeCountry = cc; state.triageFilter = null; renderAll(); }
+      },
+        el("th", { scope: "row", text: cc }),
+        el("td", { className: "num", text: mkts.length + "/" + DATA.catalogs.length }),
+        el("td", { className: "num", text: String(tot) }),
+        el("td", { className: "num", text: par + " / " + chi }),
+        el("td", { className: "num" }, pill(tit + "/" + tot, titCls)),
+        el("td", { className: "num" }, pill(bulText, bulCls)),
+        el("td", { className: "num" }, pill(manText, manCls)),
+        valCell
+      );
+      if (anyRep) {
+        var rtd = el("td");
+        var rAgg = aggReportStats(mkts);
+        if (rAgg.withReports === 0) {
+          rtd.appendChild(el("span", { className: "muted", text: "No reports" }));
+        } else {
+          appendReportSummaryPills(rtd, rAgg);
+          rtd.appendChild(el("div", {
+            className: "muted",
+            text: rAgg.withReports + "/" + mkts.length + " reports"
+          }));
+        }
+        tr.appendChild(rtd);
+      }
+      tbody.appendChild(tr);
+    });
+    overviewMount.appendChild(
+      el("h2", { id: "overview-cap", text: "Market Overview (All Product Lines)" })
+    );
+    var headRow = el("tr", null, headers.map(function (h) {
+      return el("th", { scope: "col", text: h });
+    }));
+    overviewMount.appendChild(el("div", {
+      className: "table-wrapper",
+      tabindex: "0",
+      role: "region",
+      "aria-labelledby": "overview-cap"
+    }, el("table", null, el("thead", null, headRow), tbody)));
+  }
+
+  function renderSingleCatalogOverview(cat) {
+    var anyRep = cat.markets.some(function (m) { return !!m.report; });
     var headers = [
       "Market",
       "SKUs",
@@ -465,7 +945,7 @@ _JS = """
     if (anyRep) headers.push("Post-Upload Report");
 
     var tbody = el("tbody");
-    DATA.markets.forEach(function (m, idx) {
+    cat.markets.forEach(function (m) {
       var sell = m.sellable;
       var bulText = sell > 0 ? (m.bullets_ok + "/" + sell) : "n/a";
       var manText = sell > 0 ? (m.manual_ok + "/" + sell) : "n/a";
@@ -486,11 +966,10 @@ _JS = """
       var bulCls = sell === 0 ? "pill-muted" : (m.bullets_ok === sell ? "pill-ok" : "pill-warn");
       var manCls = sell === 0 ? "pill-muted" : (m.manual_ok === sell ? "pill-ok" : "pill-warn");
       var tr = el("tr", {
-        className: "clickable-row" + (idx === state.marketIdx ? " active-market" : ""),
+        className: "clickable-row" + (m.country === state.activeCountry ? " active-market" : ""),
         onclick: function () {
-          state.marketIdx = idx;
-          state.skuFilterSet = null;
-          state.skuFilterLabel = "";
+          state.activeCountry = m.country;
+          state.triageFilter = null;
           renderAll();
         }
       },
@@ -502,76 +981,43 @@ _JS = """
         el("td", { className: "num" }, pill(manText, manCls)),
         valCell
       );
-
       if (anyRep) {
         var rtd = el("td");
-        if (!m.report) {
-          rtd.appendChild(el("span", { className: "muted", text: "No report" }));
-        } else {
-          var r = m.report;
-          var hasUnexp = !!(r.unexplained_skus.length || r.has_unexplained_summary);
-          if (r.failed > 0) {
-            rtd.appendChild(pill(plural(r.failed, "failed SKU", "failed SKUs"), "pill-err"));
-          } else if (!hasUnexp && r.blocking === 0) {
-            rtd.appendChild(pill("0 failed SKUs", "pill-ok"));
-          }
-          if (r.blocking > 0) {
-            rtd.appendChild(
-              pill(plural(r.blocking, "blocking group", "blocking groups"), "pill-err")
-            );
-          }
-          if (hasUnexp) rtd.appendChild(pill("Unexplained error", "pill-err"));
-          if (r.unknown_statuses.length) rtd.appendChild(pill("Unknown status", "pill-warn"));
-          if (r.actionable > 0) {
-            rtd.appendChild(
-              pill(plural(r.actionable, "actionable group", "actionable groups"), "pill-warn")
-            );
-          }
-          if (r.pending > 0) {
-            rtd.appendChild(
-              pill(plural(r.pending, "pending group", "pending groups"), "pill-info")
-            );
-          }
-          if (r.untouched > 0) {
-            rtd.appendChild(
-              pill(plural(r.untouched, "untouched group", "untouched groups"), "pill-muted")
-            );
-          }
-        }
+        if (!m.report) rtd.appendChild(el("span", { className: "muted", text: "No report" }));
+        else appendReportSummaryPills(rtd, aggReportStats([m]));
         tr.appendChild(rtd);
       }
       tbody.appendChild(tr);
     });
 
-    overviewMount.appendChild(el("h2", { id: "overview-cap", text: "Market Overview" }));
+    var capText = isMulti ? ("Market Overview — " + cat.name) : "Market Overview";
+    overviewMount.appendChild(el("h2", { id: "overview-cap", text: capText }));
     var headRow = el("tr", null, headers.map(function (h) {
       return el("th", { scope: "col", text: h });
     }));
-    overviewMount.appendChild(
-      el("div", {
-        className: "table-wrapper",
-        tabindex: "0",
-        role: "region",
-        "aria-labelledby": "overview-cap"
-      }, el("table", null, el("thead", null, headRow), tbody))
-    );
+    overviewMount.appendChild(el("div", {
+      className: "table-wrapper",
+      tabindex: "0",
+      role: "region",
+      "aria-labelledby": "overview-cap"
+    }, el("table", null, el("thead", null, headRow), tbody)));
   }
 
-  function renderGaps() {
-    gapsMount.textContent = "";
-    if (!DATA.coverage_gaps.length) return;
-    var ccs = DATA.markets
+  function buildCatalogGapsTable(cat, openDefault, nested) {
+    var ccs = cat.markets
       .filter(function (m) { return m.sellable > 0; })
       .map(function (m) { return m.country; });
-    var truncNote = DATA.coverage_gaps.length > 40 ? ", showing top 40 by spread" : "";
-    var titleText = "Cross-Market Attribute Coverage Gaps (" +
-      DATA.coverage_gaps.length + " attributes vary across markets" + truncNote + ")";
-    var gapOpen = DATA.coverage_gaps.length <= 15 ? "" : null;
-    var det = el("details", { className: "family", open: gapOpen },
+    var truncNote = cat.coverage_gaps.length > 40 ? ", showing top 40 by spread" : "";
+    var titleText = nested
+      ? (cat.name + ": " + cat.coverage_gaps.length +
+        " attributes vary across markets" + truncNote)
+      : ("Cross-Market Attribute Coverage Gaps (" +
+        cat.coverage_gaps.length + " attributes vary across markets" + truncNote + ")");
+    var det = el("details", { className: "family", open: openDefault ? "" : null },
       el("summary", null, el("span", { text: titleText }), pill("Sellable SKU fill %", "pill-info"))
     );
     var tbody = el("tbody");
-    DATA.coverage_gaps.slice(0, 40).forEach(function (g) {
+    cat.coverage_gaps.slice(0, 40).forEach(function (g) {
       var cells = [
         el("th", { scope: "row", className: "sku-col", text: g.attr }),
         el("td", { className: "num", text: g.spread + "%" })
@@ -589,36 +1035,98 @@ _JS = """
     ].concat(ccs.map(function (cc) {
       return el("th", { scope: "col", className: "num", text: cc });
     }));
-    det.appendChild(
-      el("div", {
-        className: "table-wrapper",
-        tabindex: "0",
-        role: "region",
-        "aria-label": "Coverage gaps"
-      }, el("table", null, el("thead", null, el("tr", null, gapHeads)), tbody))
-    );
-    gapsMount.appendChild(det);
+    det.appendChild(el("div", {
+      className: "table-wrapper",
+      tabindex: "0",
+      role: "region",
+      "aria-label": "Coverage gaps for " + cat.name
+    }, el("table", null, el("thead", null, el("tr", null, gapHeads)), tbody)));
+    return det;
   }
 
-  function skuMatchesFilter(s) {
-    if (state.skuFilterSet && !state.skuFilterSet[s.sku]) return false;
-    if (state.issuesOnly && !s.has_issue) return false;
-    if (state.query) {
-      var q = state.query;
-      var hay = [s.sku, s.title, s.highlight, s.color, s.size, s.id_val].join(" ").toLowerCase();
-      var codeHit =
-        s.val_issues.some(function (i) { return i.code.toLowerCase().indexOf(q) !== -1; }) ||
-        s.rep_findings.some(function (f) { return f.code.toLowerCase().indexOf(q) !== -1; });
-      if (hay.indexOf(q) === -1 && !codeHit) return false;
+  function renderGaps() {
+    gapsMount.textContent = "";
+    if (state.activeCatalogIdx !== null) {
+      var cat = DATA.catalogs[state.activeCatalogIdx];
+      if (cat.coverage_gaps.length) {
+        gapsMount.appendChild(buildCatalogGapsTable(cat, cat.coverage_gaps.length <= 15, false));
+      }
+      return;
     }
-    return true;
+    var withGaps = DATA.catalogs.filter(function (c) { return c.coverage_gaps.length > 0; });
+    if (!withGaps.length) return;
+    var outer = el("details", { className: "family", style: "margin-top:.85rem" },
+      el("summary", null,
+        el("span", {
+          text: "Cross-Market Attribute Coverage Gaps (" +
+            plural(withGaps.length, "product line", "product lines") + " with variance)"
+        }),
+        pill("Scoped per product line", "pill-info")
+      )
+    );
+    var inner = el("div", { style: "padding:.65rem .8rem .1rem" });
+    withGaps.forEach(function (c) { inner.appendChild(buildCatalogGapsTable(c, false, true)); });
+    outer.appendChild(inner);
+    gapsMount.appendChild(outer);
   }
 
-  function dispPillClass(disp) {
-    if (disp === "blocking") return "pill-err";
-    if (disp === "actionable") return "pill-warn";
-    if (disp === "pending") return "pill-info";
-    return "pill-muted";
+  function renderChips() {
+    marketChipsMount.textContent = "";
+    catalogChipsMount.textContent = "";
+    var faceting = !!(state.query || state.issuesOnly);
+    var actIdxs = activeCatalogIndices();
+
+    DATA.all_countries.forEach(function (cc) {
+      var present = actIdxs.some(function (i) { return !!DATA.catalogs[i]._byCountry[cc]; });
+      var hasIss = actIdxs.some(function (i) {
+        var m = DATA.catalogs[i]._byCountry[cc];
+        return m && m.has_issue;
+      });
+      var label = cc + (hasIss ? " !" : "");
+      if (faceting) {
+        var cnt = 0;
+        actIdxs.forEach(function (i) { cnt += countMatchesInMarket(DATA.catalogs[i], cc); });
+        label = cc + " (" + cnt + ")";
+      }
+      marketChipsMount.appendChild(el("button", {
+        type: "button",
+        className: "chip" + (present ? "" : " dimmed"),
+        "aria-pressed": cc === state.activeCountry ? "true" : "false",
+        text: label,
+        onclick: function () { state.activeCountry = cc; state.triageFilter = null; renderAll(); }
+      }));
+    });
+
+    if (!isMulti) return;
+    var allSum = 0;
+    var perCat = DATA.catalogs.map(function (c) {
+      var n = countMatchesInMarket(c, state.activeCountry);
+      allSum += n;
+      return n;
+    });
+    var allLbl = faceting ? ("All lines (" + allSum + ")") : "All lines";
+    catalogChipsMount.appendChild(el("button", {
+      type: "button",
+      className: "chip",
+      "aria-pressed": state.activeCatalogIdx === null ? "true" : "false",
+      text: allLbl,
+      onclick: function () { selectCatalog(null); }
+    }));
+    DATA.catalogs.forEach(function (c, idx) {
+      var present = !!c._byCountry[state.activeCountry];
+      var lbl = faceting ? (c.name + " (" + perCat[idx] + ")") : c.name;
+      catalogChipsMount.appendChild(el("button", {
+        type: "button",
+        className: "chip" + (present ? "" : " dimmed"),
+        "aria-pressed": state.activeCatalogIdx === idx ? "true" : "false",
+        text: lbl,
+        onclick: function () {
+          state.activeCatalogIdx = idx;
+          state.triageFilter = null;
+          renderAll();
+        }
+      }));
+    });
   }
 
   function buildIdNode(s) {
@@ -657,9 +1165,7 @@ _JS = """
         : (s.outcome === "succeeded" ? "pill-ok" : "pill-info");
       container.appendChild(pill(formatOutcome(s.outcome), oCls));
     }
-    if (s.unexplained_err) {
-      container.appendChild(pill("Unexplained error", "pill-err"));
-    }
+    if (s.unexplained_err) container.appendChild(pill("Unexplained error", "pill-err"));
     s.val_issues.forEach(function (i) {
       container.appendChild(pill(i.code, i.sev === "error" ? "pill-err" : "pill-warn"));
     });
@@ -675,14 +1181,13 @@ _JS = """
 
   function buildDetailContent(s) {
     var grid = el("div", { className: "detail-grid" });
-
     var copyBox = el("div", { className: "detail-box" }, el("h4", { text: "Copy & Compliance" }));
     if (s.bullets.length) {
       copyBox.appendChild(
         el("div", { className: "muted", text: "Bullets (" + s.bullets.length + "):" })
       );
-      var bItems = s.bullets.map(function (b) { return el("li", { text: b }); });
-      copyBox.appendChild(el("ul", null, bItems));
+      var bLis = s.bullets.map(function (b) { return el("li", { text: b }); });
+      copyBox.appendChild(el("ul", null, bLis));
     } else {
       copyBox.appendChild(el("div", { className: "muted", text: "No bullets" }));
     }
@@ -694,10 +1199,7 @@ _JS = """
       var manLine = el("div", null, el("strong", { text: "GPSR Manual: " }));
       if (isSafeHttps(s.manual_url)) {
         manLine.appendChild(el("a", {
-          href: s.manual_url,
-          target: "_blank",
-          rel: "noopener noreferrer",
-          text: s.manual_url
+          href: s.manual_url, target: "_blank", rel: "noopener noreferrer", text: s.manual_url
         }));
       } else {
         manLine.appendChild(el("span", { text: s.manual_url }));
@@ -723,9 +1225,8 @@ _JS = """
       });
       s.rep_findings.forEach(function (f) {
         var lbl = f.disp.toUpperCase() + " " + f.code + " x" + f.n;
-        ul.appendChild(
-          el("li", null, pill(lbl, dispPillClass(f.disp)), " " + f.attr + ": " + f.msg)
-        );
+        var fPill = pill(lbl, dispPillClass(f.disp));
+        ul.appendChild(el("li", null, fPill, " " + f.attr + ": " + f.msg));
       });
       issBox.appendChild(ul);
       grid.appendChild(issBox);
@@ -753,7 +1254,6 @@ _JS = """
       ));
     });
     allDet.appendChild(el("table", null, atb));
-
     return el("div", null, grid, allDet);
   }
 
@@ -860,9 +1360,7 @@ _JS = """
       text: "Show parent details",
       onclick: function () {
         if (detMount) {
-          detMount.remove();
-          detMount = null;
-          detBtn.textContent = "Show parent details";
+          detMount.remove(); detMount = null; detBtn.textContent = "Show parent details";
         } else {
           detMount = el("div", { className: "parent-details" }, buildDetailContent(p));
           card.appendChild(detMount);
@@ -872,7 +1370,6 @@ _JS = """
     });
     head.appendChild(detBtn);
     card.appendChild(head);
-
     card.appendChild(el(
       "div",
       { className: "parent-card-title" },
@@ -892,21 +1389,17 @@ _JS = """
 
   function cellSeverity(children, idxs) {
     if (idxs.length > 1) return "error";
-    var hasErr = idxs.some(function (i) { return children[i].severity === "error"; });
-    if (hasErr) return "error";
+    if (idxs.some(function (i) { return children[i].severity === "error"; })) return "error";
     var hasWarn = idxs.some(function (i) { return children[i].severity === "warning"; });
     return hasWarn ? "warning" : "ok";
   }
 
-  function buildFamilyBlock(fam, m, filtering) {
-    var parentMatches = fam.parent ? skuMatchesFilter(fam.parent) : false;
+  function buildFamilyBlock(fam, catIdx, openDefault, filtering) {
+    var parentMatches = fam.parent ? skuMatchesFilter(fam.parent, catIdx) : false;
     var matchedChildIdx = Object.create(null);
     var matchedChildCount = 0;
     fam.children.forEach(function (c, i) {
-      if (skuMatchesFilter(c)) {
-        matchedChildIdx[i] = true;
-        matchedChildCount += 1;
-      }
+      if (skuMatchesFilter(c, catIdx)) { matchedChildIdx[i] = true; matchedChildCount += 1; }
     });
     var totalMatched = (parentMatches ? 1 : 0) + matchedChildCount;
     if (filtering && totalMatched === 0) return { block: null, shown: 0 };
@@ -937,10 +1430,12 @@ _JS = """
       ));
     }
 
-    var isOpen = (filtering || m.families.length <= 2) ? "" : null;
-    var det = el("details", { className: "family", open: isOpen }, el("summary", null, sumMain));
+    var det = el(
+      "details",
+      { className: "family", open: openDefault ? "" : null },
+      el("summary", null, sumMain)
+    );
     det.appendChild(buildParentCard(fam, parentMatches));
-
     if (!fam.children.length) return { block: det, shown: totalMatched };
 
     var famState = { filterIndices: null, filterLabel: "", activeKey: "" };
@@ -972,9 +1467,7 @@ _JS = """
             text: row.label + " (" + rowIdxs.length + ")",
             onclick: function () {
               if (famState.activeKey === rowKey) {
-                famState.filterIndices = null;
-                famState.filterLabel = "";
-                famState.activeKey = "";
+                famState.filterIndices = null; famState.filterLabel = ""; famState.activeKey = "";
               } else {
                 famState.filterIndices = rowIdxs;
                 famState.filterLabel = row.label === "All"
@@ -1002,7 +1495,7 @@ _JS = """
               ? (idxs.length + "x")
               : (sev === "error" ? "✕" : (sev === "warning" ? "!" : "✓"));
             var tip = idxs.map(function (ci) { return fam.children[ci].sku; }).join(", ");
-            var cBtn = el("button", {
+            trCells.push(el("td", null, el("button", {
               type: "button",
               className: cls,
               "aria-pressed": famState.activeKey === cellKey ? "true" : "false",
@@ -1010,9 +1503,7 @@ _JS = """
               text: sym,
               onclick: function () {
                 if (famState.activeKey === cellKey) {
-                  famState.filterIndices = null;
-                  famState.filterLabel = "";
-                  famState.activeKey = "";
+                  famState.filterIndices = null; famState.filterLabel = ""; famState.activeKey = "";
                 } else {
                   famState.filterIndices = idxs;
                   famState.filterLabel = row.label + " · " + mx.cols[cIdx];
@@ -1020,8 +1511,7 @@ _JS = """
                 }
                 renderFamilyBody();
               }
-            });
-            trCells.push(el("td", null, cBtn));
+            })));
           });
           mtb.appendChild(el("tr", null, trCells));
         });
@@ -1056,9 +1546,7 @@ _JS = """
             className: "btn",
             text: "Show all children",
             onclick: function () {
-              famState.filterIndices = null;
-              famState.filterLabel = "";
-              famState.activeKey = "";
+              famState.filterIndices = null; famState.filterLabel = ""; famState.activeKey = "";
               renderFamilyBody();
             }
           })
@@ -1081,14 +1569,7 @@ _JS = """
             type: "button",
             className: "btn",
             text: "Clear toolbar filters",
-            onclick: function () {
-              state.query = "";
-              state.issuesOnly = false;
-              state.skuFilterSet = null;
-              state.skuFilterLabel = "";
-              renderControls();
-              renderMarket();
-            }
+            onclick: clearToolbarFilters
           }));
         }
         tableMount.appendChild(notice);
@@ -1111,110 +1592,58 @@ _JS = """
     return { block: det, shown: totalMatched };
   }
 
-  function renderControls() {
-    controlsMount.textContent = "";
-    if (!DATA.markets.length) return;
-    var chips = el("div", { className: "chips" }, DATA.markets.map(function (m, idx) {
-      return el("button", {
-        type: "button",
-        className: "chip",
-        "aria-pressed": idx === state.marketIdx ? "true" : "false",
-        text: m.country + (m.has_issue ? " !" : ""),
-        onclick: function () {
-          state.marketIdx = idx;
-          state.skuFilterSet = null;
-          state.skuFilterLabel = "";
-          renderAll();
-        }
-      });
-    }));
-
-    var search = el("input", {
-      type: "search",
-      placeholder: "Filter SKU, title, ID, error code...",
-      value: state.query,
-      oninput: function (ev) {
-        state.query = ev.target.value.trim().toLowerCase();
-        renderMarket();
-      }
-    });
-
-    var issToggle = el("label", { className: "toggle" },
-      el("input", {
-        type: "checkbox",
-        checked: state.issuesOnly ? "" : null,
-        onchange: function (ev) { state.issuesOnly = ev.target.checked; renderMarket(); }
-      }),
-      el("span", { text: "Issues only" })
-    );
-
-    var toggleAllBtn = el("button", {
-      type: "button",
-      className: "btn",
-      text: "Expand / Collapse families",
-      onclick: function () {
-        var fams = marketMount.querySelectorAll("details.family");
-        var anyClosed = Array.prototype.some.call(fams, function (d) { return !d.open; });
-        Array.prototype.forEach.call(fams, function (d) { d.open = anyClosed; });
-      }
-    });
-
-    var countSpan = el("span", { className: "count-note", id: "shown-count" });
-    controlsMount.appendChild(
-      el("div", { className: "toolbar" }, chips, search, issToggle, toggleAllBtn, countSpan)
-    );
-  }
-
-  function buildReportPanel(m) {
+  function buildReportPanel(m, catIdx) {
     var r = m.report;
-    var tsNote = r.timestamp ? (" · " + r.timestamp) : "";
-    var repTitle = "Post-Upload Report (" + r.file + tsNote + "): ";
-    var tp = el("div", { className: "triage-panel" },
-      el("div", null,
-        el("strong", { text: repTitle }),
+    var hasActiveTriage = state.triageFilter && state.triageFilter.catalogIdx === catIdx;
+    var needsAttention = !isMulti || r.failed > 0 || r.blocking > 0 || r.actionable > 0 ||
+      r.pending > 0 || r.unexplained_skus.length > 0 || r.has_unexplained_summary ||
+      r.unknown_statuses.length > 0;
+    var det = el("details", {
+      className: "triage-panel",
+      open: (needsAttention || hasActiveTriage) ? "" : null
+    },
+      el("summary", null,
+        el("strong", { text: "Post-Upload Report (" + r.file + ")" }),
         pill("Processed: " + r.processed, "pill-muted"),
         pill("Succeeded: " + r.succeeded, "pill-ok"),
         pill("Other Errors: " + r.other_errors, r.other_errors > 0 ? "pill-info" : "pill-muted"),
         pill("Failed: " + r.failed, r.failed > 0 ? "pill-err" : "pill-ok")
       )
     );
+    var body = el("div", { className: "triage-body" });
     if (r.unknown_statuses.length) {
-      tp.appendChild(el("div", {
+      body.appendChild(el("div", {
         className: "banner",
         text: "Unrecognized submission status(es): " + r.unknown_statuses.join(", ")
       }));
     }
     if (r.unexplained_skus.length || r.has_unexplained_summary) {
+      var uList = r.unexplained_skus
+        .map(function (x) { return x.sku + " [" + x.status + "]"; })
+        .slice(0, 8)
+        .join(", ");
       var uText = r.unexplained_skus.length
-        ? ("Unexplained errored SKUs (" + r.unexplained_skus.length + "): " +
-          r.unexplained_skus
-            .map(function (x) { return x.sku + " [" + x.status + "]"; })
-            .slice(0, 8)
-            .join(", "))
+        ? ("Unexplained errored SKUs (" + r.unexplained_skus.length + "): " + uList)
         : "Summary counts report failed/other_errors without matching error findings.";
-      tp.appendChild(el("div", { className: "banner", text: uText }));
+      body.appendChild(el("div", { className: "banner", text: uText }));
     }
     if (r.report_only_skus.length) {
       var extraCount = r.report_only_skus.length - 10;
       var extra = extraCount > 0 ? (" +" + extraCount + " more") : "";
-      tp.appendChild(el("div", {
+      body.appendChild(el("div", {
         className: "muted",
         text: "In report only (not in catalog for " + m.country + "): " +
           r.report_only_skus.slice(0, 10).join(", ") + extra
       }));
     }
-    if (state.skuFilterLabel) {
-      tp.appendChild(el("div", { style: "margin-top:.35rem" },
-        pill("Filtered to: " + state.skuFilterLabel, "pill-info"),
+    if (hasActiveTriage) {
+      body.appendChild(el("div", { style: "margin-top:.35rem" },
+        pill("Filtered to: " + state.triageFilter.label, "pill-info"),
         el("button", {
           type: "button",
           className: "btn",
           text: "Clear group filter",
-          onclick: function () {
-            state.skuFilterSet = null;
-            state.skuFilterLabel = "";
-            renderMarket();
-          }
+          onclick: function () { state.triageFilter = null; renderMarket(); }
         })
       ));
     }
@@ -1226,35 +1655,33 @@ _JS = """
     });
     primary.forEach(function (g) {
       var lbl = g.disp.toUpperCase() + " (" + g.prov + ") " + g.code + " | " + g.grp;
+      var isAct = hasActiveTriage && state.triageFilter.key === lbl;
       var counts = "(" + plural(g.skus.length, "SKU", "SKUs") + ", " +
         plural(g.raw_count, "row", "rows") + ")";
-      var note = counts + " — " + g.msg.slice(0, 140);
-      tp.appendChild(el("div", {
-        className: "triage-item" + (state.skuFilterLabel === lbl ? " active-filter" : ""),
+      body.appendChild(el("div", {
+        className: "triage-item" + (isAct ? " active-filter" : ""),
         onclick: function () {
-          if (state.skuFilterLabel === lbl) {
-            state.skuFilterSet = null;
-            state.skuFilterLabel = "";
+          if (isAct) {
+            state.triageFilter = null;
           } else {
             var sset = Object.create(null);
             g.skus.forEach(function (k) { sset[k] = true; });
-            state.skuFilterSet = sset;
-            state.skuFilterLabel = lbl;
+            state.triageFilter = { catalogIdx: catIdx, key: lbl, label: lbl, skus: sset };
           }
           renderMarket();
         }
       },
         pill(g.disp.toUpperCase() + " | " + g.prov, dispPillClass(g.disp)),
         el("strong", { text: g.code + " " + g.grp }),
-        el("span", { className: "muted", text: note })
+        el("span", { className: "muted", text: counts + " — " + g.msg.slice(0, 140) })
       ));
     });
     if (secondary.length) {
-      var secTitle = "Untouched & Advisory groups (" + secondary.length + ")";
+      var secLbl = "Untouched & Advisory groups (" + secondary.length + ")";
       var secDet = el(
         "details",
         { style: "margin-top:.4rem" },
-        el("summary", { className: "muted", text: secTitle })
+        el("summary", { className: "muted", text: secLbl })
       );
       secondary.forEach(function (g) {
         var line = "[" + g.disp.toUpperCase() + "] " + g.code + " | " + g.grp +
@@ -1264,108 +1691,188 @@ _JS = """
           el("div", { className: "muted", style: "padding:.15rem .4rem", text: line })
         );
       });
-      tp.appendChild(secDet);
+      body.appendChild(secDet);
     }
-    return tp;
+    det.appendChild(body);
+    return det;
   }
 
   function renderMarket() {
     marketMount.textContent = "";
-    if (!DATA.markets.length) return;
-    var m = DATA.markets[state.marketIdx];
+    if (!DATA.all_countries.length) return;
+    var cc = state.activeCountry;
+    var actIdxs = activeCatalogIndices();
+    var presentIdxs = actIdxs.filter(function (i) { return !!DATA.catalogs[i]._byCountry[cc]; });
 
-    if (m.unscoped_val.length) {
-      var uBanner = el(
-        "div",
-        { className: "banner" },
-        el("strong", { text: "Batch validation issues: " })
-      );
-      m.unscoped_val.forEach(function (i) {
-        var uMsg = "[" + i.sev.toUpperCase() + ":" + i.code + "] " + i.attr + ": " + i.msg;
-        uBanner.appendChild(el("div", { text: uMsg }));
-      });
-      marketMount.appendChild(uBanner);
+    if (!presentIdxs.length && state.activeCatalogIdx !== null) {
+      var selCat = DATA.catalogs[state.activeCatalogIdx];
+      var msg = selCat.name + " has no SKUs in " + cc + ".";
+      var bnr = el("div", { className: "banner" }, el("span", { text: msg + " " }));
+      if (isMulti) {
+        bnr.appendChild(el("button", {
+          type: "button",
+          className: "btn",
+          text: "Show all product lines in " + cc,
+          onclick: function () { selectCatalog(null); }
+        }));
+      }
+      marketMount.appendChild(bnr);
+      shownCountEl.textContent = "Showing 0 of 0 SKUs (" + cc + ")";
+      return;
     }
 
-    if (m.report) marketMount.appendChild(buildReportPanel(m));
+    var filtering = !!(state.query || state.issuesOnly || state.triageFilter);
+    var totalFamsInView = 0;
+    var totalSkusInView = 0;
+    presentIdxs.forEach(function (i) {
+      var m = DATA.catalogs[i]._byCountry[cc];
+      totalFamsInView += m.families.length;
+      totalSkusInView += m.total_skus;
+    });
+    var autoOpenFams = filtering || totalFamsInView <= 2;
 
     var shown = 0;
-    var filtering = !!(state.query || state.issuesOnly || state.skuFilterSet);
-    var blocks = [];
+    var renderedSections = 0;
 
-    m.families.forEach(function (fam) {
-      var built = buildFamilyBlock(fam, m, filtering);
-      if (built.block) {
-        shown += built.shown;
-        blocks.push(built.block);
+    presentIdxs.forEach(function (catIdx) {
+      var cat = DATA.catalogs[catIdx];
+      var m = cat._byCountry[cc];
+      var secBlocks = [];
+      var secShown = 0;
+
+      m.families.forEach(function (fam) {
+        var built = buildFamilyBlock(fam, catIdx, autoOpenFams, filtering);
+        if (built.block) { secShown += built.shown; secBlocks.push(built.block); }
+      });
+
+      if (m.standalones.length) {
+        var visStand = m.standalones.filter(function (s) { return skuMatchesFilter(s, catIdx); });
+        if (!filtering || visStand.length) {
+          secShown += visStand.length;
+          var standIssues = m.standalones.filter(function (r) { return r.has_issue; }).length;
+          var sIssPill = standIssues > 0
+            ? pill(plural(standIssues, "SKU", "SKUs") + " with issues", "pill-warn")
+            : pill("Clean", "pill-ok");
+          var sDet = el("details", { className: "family", open: "" },
+            el("summary", null,
+              el("span", { text: "Standalone SKUs" }),
+              pill(plural(m.standalones.length, "SKU", "SKUs"), "pill-info"),
+              sIssPill
+            )
+          );
+          var stb = el("tbody", null, visStand.map(function (s) { return buildSkuRow(s); }));
+          var stbl = el("table", { className: "sku-table" }, skuTableHead(), stb);
+          sDet.appendChild(el("div", { className: "table-wrapper" }, stbl));
+          secBlocks.push(sDet);
+        }
       }
+
+      var hasTriageHere = state.triageFilter && state.triageFilter.catalogIdx === catIdx;
+      if (filtering && !secBlocks.length && !hasTriageHere) return;
+
+      shown += secShown;
+      renderedSections += 1;
+
+      if (isMulti && state.activeCatalogIdx === null) {
+        marketMount.appendChild(el("h3", { className: "cat-heading" },
+          el("span", { text: cat.name }),
+          pill(plural(m.total_skus, "SKU", "SKUs"), "pill-muted"),
+          m.template_name ? pill(m.template_name, "pill-muted") : null
+        ));
+      }
+      if (m.unscoped_val.length) {
+        var uBanner = el(
+          "div",
+          { className: "banner" },
+          el("strong", { text: "Batch validation issues: " })
+        );
+        m.unscoped_val.forEach(function (i) {
+          var uMsg = "[" + i.sev.toUpperCase() + ":" + i.code + "] " + i.attr + ": " + i.msg;
+          uBanner.appendChild(el("div", { text: uMsg }));
+        });
+        marketMount.appendChild(uBanner);
+      }
+      if (m.report) marketMount.appendChild(buildReportPanel(m, catIdx));
+      secBlocks.forEach(function (b) { marketMount.appendChild(b); });
     });
 
-    if (m.standalones.length) {
-      var visStand = m.standalones.filter(skuMatchesFilter);
-      if (!filtering || visStand.length) {
-        shown += visStand.length;
-        var standIssues = m.standalones.filter(function (r) { return r.has_issue; }).length;
-        var sIssPill = standIssues > 0
-          ? pill(plural(standIssues, "SKU", "SKUs") + " with issues", "pill-warn")
-          : pill("Clean", "pill-ok");
-        var sDet = el("details", { className: "family", open: "" },
-          el("summary", null,
-            el("span", { text: "Standalone SKUs" }),
-            pill(plural(m.standalones.length, "SKU", "SKUs"), "pill-info"),
-            sIssPill
-          )
-        );
-        var stb = el("tbody", null, visStand.map(function (s) { return buildSkuRow(s); }));
-        var stbl = el("table", { className: "sku-table" }, skuTableHead(), stb);
-        sDet.appendChild(el("div", { className: "table-wrapper" }, stbl));
-        blocks.push(sDet);
-      }
-    }
-
-    if (!blocks.length) {
-      marketMount.appendChild(
-        el("div", { className: "banner", text: "No SKUs match the current filter." })
+    if (!renderedSections) {
+      var emptyDiv = el(
+        "div",
+        { className: "banner" },
+        el("span", { text: "No SKUs match the current filter. " })
       );
-    } else {
-      blocks.forEach(function (b) { marketMount.appendChild(b); });
+      if (isMulti && state.activeCatalogIdx !== null) {
+        var otherMatches = 0;
+        DATA.catalogs.forEach(function (c, i) {
+          if (i !== state.activeCatalogIdx) otherMatches += countMatchesInMarket(c, cc);
+        });
+        if (otherMatches > 0) {
+          emptyDiv.appendChild(el("span", {
+            text: plural(otherMatches, "match", "matches") + " in other product lines. "
+          }));
+          emptyDiv.appendChild(el("button", {
+            type: "button",
+            className: "btn",
+            text: "Show all lines",
+            onclick: function () { selectCatalog(null); }
+          }));
+        }
+      }
+      marketMount.appendChild(emptyDiv);
     }
-    var cntEl = document.getElementById("shown-count");
-    if (cntEl) {
-      cntEl.textContent = "Showing " + shown + " of " + m.total_skus + " SKUs (" + m.country + ")";
-    }
+    shownCountEl.textContent = "Showing " + shown + " of " + totalSkusInView + " SKUs (" + cc + ")";
   }
 
   function renderAll() {
+    renderBrandOverview();
     renderOverview();
-    renderControls();
+    renderGaps();
+    renderChips();
     renderMarket();
   }
 
-  renderGaps();
+  initControls();
   renderAll();
 })();
 """
 
 
-def render_review_html(review: CatalogReview) -> str:
-    """Render a `CatalogReview` snapshot into a single offline self-contained HTML document."""
-    payload = _build_payload(review)
-    title = html.escape(f"Catalog Review — {review.catalog_name}", quote=True)
-    meta_bits = [
-        f"Action: {review.record_action}",
-        f"Profile: {review.profile_name or 'none'}",
-        f"Generated: {payload['generated_at']}",
-    ]
-    if review.exclude_prefixes:
-        meta_bits.append("Excluded prefixes: " + ", ".join(review.exclude_prefixes))
-    meta_html = "".join(f"<span>{html.escape(b)}</span>" for b in meta_bits)
-
+def _header_meta_and_unmatched(board: BoardReview, generated_at: str) -> tuple[str, str]:
+    if len(board.catalogs) == 1:
+        rev = board.catalogs[0]
+        bits = [
+            f"Action: {rev.record_action}",
+            f"Profile: {rev.profile_name or 'none'}",
+            f"Generated: {generated_at}",
+        ]
+        if rev.exclude_prefixes:
+            bits.append("Excluded prefixes: " + ", ".join(rev.exclude_prefixes))
+        unmatched = list(rev.unmatched_inputs)
+    else:
+        bits = [
+            f"{len(board.catalogs)} product lines",
+            f"{len(board.all_countries)} markets",
+            f"{board.total_sku_market_rows} SKU-market rows",
+            f"Generated: {generated_at}",
+        ]
+        unmatched = [
+            f"[{c.catalog_name}] {note}" for c in board.catalogs for note in c.unmatched_inputs
+        ]
+    meta_html = "".join(f"<span>{html.escape(b)}</span>" for b in bits)
     unmatched_html = ""
-    if review.unmatched_inputs:
-        items = "".join(f"<div>{html.escape(u)}</div>" for u in review.unmatched_inputs)
+    if unmatched:
+        items = "".join(f"<div>{html.escape(u)}</div>" for u in unmatched)
         unmatched_html = f'<div class="banner"><strong>Unmatched inputs:</strong>{items}</div>'
+    return meta_html, unmatched_html
 
+
+def render_board_html(board: BoardReview) -> str:
+    """Render a `BoardReview` (1 or more catalogs) into a single offline HTML document."""
+    payload = _build_board_payload(board)
+    prefix = "Catalog Board" if len(board.catalogs) > 1 else "Catalog Review"
+    title = html.escape(f"{prefix} — {board.board_name}", quote=True)
+    meta_html, unmatched_html = _header_meta_and_unmatched(board, payload["generated_at"])
     json_blob = _safe_json_for_script(payload)
     return (
         "<!DOCTYPE html>\n"
@@ -1392,3 +1899,8 @@ def render_review_html(review: CatalogReview) -> str:
         "</body>\n"
         "</html>\n"
     )
+
+
+def render_review_html(review: CatalogReview) -> str:
+    """Render a single `CatalogReview` into a standalone offline HTML document."""
+    return render_board_html(BoardReview(board_name=review.catalog_name, catalogs=(review,)))

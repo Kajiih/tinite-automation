@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from amazon_catalog.board import (
+    BoardBuildResult,
+    BoardCatalogSpec,
+    BoardSpec,
+    build_board_from_manifest,
+    load_board_manifest,
+)
 from amazon_catalog.catalog import Catalog, ProductItem
 from amazon_catalog.compiler import (
     CompileResult,
@@ -23,6 +30,7 @@ from amazon_catalog.report import (
 )
 from amazon_catalog.review import (
     AttributeCoverageGap,
+    BoardReview,
     CatalogReview,
     CollapsedSkuFinding,
     MarketReview,
@@ -33,7 +41,7 @@ from amazon_catalog.review import (
     build_catalog_review,
     format_size_label,
 )
-from amazon_catalog.review_html import render_review_html
+from amazon_catalog.review_html import render_board_html, render_review_html
 from amazon_catalog.schema import (
     COUNTRY_TO_AMAZON_DOMAIN,
     TemplateSchema,
@@ -45,6 +53,10 @@ from amazon_catalog.validator import ValidationIssue, validate_rows
 __all__ = [
     "COUNTRY_TO_AMAZON_DOMAIN",
     "AttributeCoverageGap",
+    "BoardBuildResult",
+    "BoardCatalogSpec",
+    "BoardReview",
+    "BoardSpec",
     "Catalog",
     "CatalogProfile",
     "CatalogReview",
@@ -68,15 +80,18 @@ __all__ = [
     "VariationMatrix",
     "amazon_product_url",
     "attribute_group",
+    "build_board_from_manifest",
     "build_catalog_review",
     "compile_to_template",
     "diff_catalog_vs_template",
     "format_size_label",
     "import_workbook",
+    "load_board_manifest",
     "load_profile",
     "load_template_schema",
     "parse_processing_summary",
     "parse_sku_outcome",
+    "render_board_html",
     "render_review_html",
     "validate_rows",
 ]

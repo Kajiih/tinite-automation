@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import urllib.parse
 import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
+from amazon_catalog.board import build_board_from_manifest, load_board_manifest
 from amazon_catalog.catalog import Catalog, ProductItem
 from amazon_catalog.cli import main as cli_main
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
@@ -25,13 +27,14 @@ from amazon_catalog.report import (
     parse_sku_outcome,
 )
 from amazon_catalog.review import (
+    BoardReview,
     ReviewSku,
     VariationFamily,
     amazon_product_url,
     build_catalog_review,
     format_size_label,
 )
-from amazon_catalog.review_html import render_review_html
+from amazon_catalog.review_html import render_board_html, render_review_html
 from amazon_catalog.schema import (
     COUNTRY_TO_AMAZON_DOMAIN,
     MARKETPLACE_ID_TO_COUNTRY,
@@ -3209,8 +3212,8 @@ def test_review_html_escaping_report_collapse_and_cli_end_to_end(
     start_tag = '<script id="review-data" type="application/json">'
     s_idx = html_text.index(start_tag) + len(start_tag)
     payload = json.loads(html_text[s_idx : html_text.index("</script>", s_idx)])
-    assert len(payload["markets"]) == 1
-    nl_m = payload["markets"][0]
+    assert len(payload["catalogs"]) == 1
+    nl_m = payload["catalogs"][0]["markets"][0]
     assert nl_m["report"]["report_only_skus"] == ["SKU-ONLY-IN-REPORT"]
 
     by_sku = {s["sku"]: s for s in nl_m["standalones"]}
@@ -3218,7 +3221,10 @@ def test_review_html_escaping_report_collapse_and_cli_end_to_end(
     f_100907 = [f for f in by_sku["SKU-HTML"]["rep_findings"] if f["code"] == "100907"]
     assert len(f_100907) == 1
     assert f_100907[0]["n"] == 2
-    assert f_100907[0]["msg"] == "Submitted manual error"
+    raw_msg = f_100907[0]["msg"]
+    assert (payload["strings"][raw_msg] if isinstance(raw_msg, int) else raw_msg) == (
+        "Submitted manual error"
+    )
     assert by_sku["SKU-HTML"]["has_issue"] is True
     # SKU-UNTOUCHED has only an untouched 90248 finding -> must NOT trigger has_issue
     assert by_sku["SKU-UNTOUCHED"]["has_issue"] is False
@@ -3390,9 +3396,200 @@ def test_variation_matrix_html_payload() -> None:
     start_tag = '<script id="review-data" type="application/json">'
     s_idx = html_out.index(start_tag) + len(start_tag)
     payload = json.loads(html_out[s_idx : html_out.index("</script>", s_idx)])
-    fam_json = payload["markets"][0]["families"][0]
+    fam_json = payload["catalogs"][0]["markets"][0]["families"][0]
     assert fam_json["summary"] == "1 color · 1 size (XL)"
     assert fam_json["matrix"] == {"cols": ["XL"], "rows": [{"label": "Black", "cells": [[0]]}]}
     assert fam_json["children"][0]["product_url"] == "https://www.amazon.fr/dp/B0DEMO9999"
     assert fam_json["children"][0]["size"] == "XL"
     assert fam_json["children"][0]["severity"] == "ok"
+
+
+def _setup_board_fixture(tmp_path: Path) -> tuple[Path, str]:
+    tpl_dir = tmp_path / "templates"
+    tpl_dir.mkdir()
+    tpl_nl = _make_feed256_template(tpl_dir / "NL_blank.xlsm")
+    # Excel lock file matching the glob must be ignored (must not crash with BadZipFile!)
+    (tpl_dir / "~$NL_blank.xlsm").write_text("not a zip", encoding="utf-8")
+
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir()
+    rep_old = _make_triage_summary_workbook(
+        rep_dir / "NL_rep_r1.xlsm",
+        mkt_id="A1805IZSGTT6HS",
+        lang="nl_NL",
+        data_rows_xml=(
+            '<row r="7"><c r="A7" t="inlineStr"><is><t>FOUT</t></is></c>'
+            '<c r="B7"><v>1</v></c><c r="D7" t="inlineStr"><is><t>SKU-A1</t></is></c></row>'
+        ),
+        summary_counts=(1, 0, 0, 1, 0),
+        finding_rows=[("8541", "Error", "NL", "Old failure", "Errors (B7)", "SKU-A1")],
+    )
+    rep_new = _make_triage_summary_workbook(
+        rep_dir / "NL_rep_r2.xlsm",
+        mkt_id="A1805IZSGTT6HS",
+        lang="nl_NL",
+        data_rows_xml=(
+            '<row r="7"><c r="A7" t="inlineStr"><is><t>SUCCES</t></is></c>'
+            '<c r="B7"><v>0</v></c><c r="D7" t="inlineStr"><is><t>SKU-A1</t></is></c></row>'
+        ),
+        summary_counts=(1, 1, 0, 0, 0),
+        finding_rows=[],
+    )
+    os.utime(rep_old, (1_700_000_000, 1_700_000_000))
+    os.utime(rep_new, (1_700_001_000, 1_700_001_000))
+
+    long_bullet = "Repeated long marketing bullet shared across every SKU in the catalog."
+    Catalog(
+        name="Line A",
+        items=[
+            ProductItem(
+                sku="SKU-A1",
+                product_type="SANITARY_NAPKIN",
+                shared={"bullet_point#1.value": long_bullet},
+                marketplaces={"NL": {"item_name#1.value": "Acme Pads Alpha"}},
+            ),
+            ProductItem(
+                sku="SKU-A2",
+                product_type="SANITARY_NAPKIN",
+                shared={"bullet_point#1.value": long_bullet},
+                marketplaces={"NL": {"item_name#1.value": "Acme Pads Beta"}},
+            ),
+        ],
+    ).save_json(tmp_path / "line_a.json")
+    Catalog(
+        name="Line B",
+        items=[
+            ProductItem(
+                sku="SKU-B1",
+                product_type="SANITARY_NAPKIN",
+                shared={"bullet_point#1.value": long_bullet},
+                marketplaces={
+                    "FR": {"item_name#1.value": "Acme Cup FR"},
+                    "NL": {"item_name#1.value": "Acme Cup NL"},
+                },
+            ),
+        ],
+    ).save_json(tmp_path / "line_b.json")
+
+    manifest_path = tmp_path / "brand_board.json"
+    manifest_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "Acme EU Brand Board",
+            "catalogs": [
+                {
+                    "label": "Line Alpha",
+                    "catalog": "line_a.json",
+                    "templates": [str(tpl_dir / "*_blank.xlsm")],
+                    "reports": ["reports/NL_rep_*.xlsm"],
+                    "report_selection": "latest_per_country",
+                },
+                {
+                    "label": "Line Beta",
+                    "catalog": "line_b.json",
+                    "templates": [str(tpl_nl)],
+                    "reports": ["reports/nonexistent_*.xlsm"],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    return manifest_path, long_bullet
+
+
+def test_board_manifest_globbing_latest_reports_interning_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, long_bullet = _setup_board_fixture(tmp_path)
+    built = build_board_from_manifest(manifest_path)
+    assert built.board.all_countries == ("FR", "NL")
+    assert built.board.total_sku_market_rows == 4
+    assert built.report_counts == {"Line Alpha": 1, "Line Beta": 0}
+    alpha_nl = built.board.catalogs[0].markets[0]
+    assert alpha_nl.report is not None
+    assert alpha_nl.report.path.name == "NL_rep_r2.xlsm"
+    assert alpha_nl.report.failed_count == 0
+
+    out_html = tmp_path / "board.html"
+    assert cli_main(["board", str(manifest_path), "-o", str(out_html)]) == 0
+    stdout = capsys.readouterr().out
+    assert "Wrote catalog board (2 product line(s), 2 market(s), 4 SKU-market rows)" in stdout
+
+    html_text = out_html.read_text(encoding="utf-8")
+    assert html_text.count("</script>") == 2
+    start_tag = '<script id="review-data" type="application/json">'
+    s_idx = html_text.index(start_tag) + len(start_tag)
+    payload = json.loads(html_text[s_idx : html_text.index("</script>", s_idx)])
+    assert long_bullet in payload["strings"]
+    a1 = payload["catalogs"][0]["markets"][0]["standalones"][0]
+    assert a1["bullets"] == [payload["strings"].index(long_bullet)]
+    assert render_board_html(built.board).startswith("<!DOCTYPE html>")
+
+
+def test_board_manifest_validation_errors_and_overlap_warning(tmp_path: Path) -> None:
+    manifest_path, _ = _setup_board_fixture(tmp_path)
+    built = build_board_from_manifest(manifest_path)
+
+    with pytest.raises(ValueError, match="Duplicate catalog_name"):
+        BoardReview(board_name="Dup", catalogs=(built.board.catalogs[0], built.board.catalogs[0]))
+
+    bad_ver = tmp_path / "bad_ver.json"
+    bad_ver.write_text('{"schema_version": 2, "catalogs": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="schema_version"):
+        load_board_manifest(bad_ver)
+
+    bad_tpl = tmp_path / "bad_tpl.json"
+    bad_tpl.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "Bad Tpl",
+            "catalogs": [
+                {"label": "A", "catalog": "line_a.json", "templates": ["templates/none_*.xlsm"]}
+            ],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="matched 0 files"):
+        build_board_from_manifest(bad_tpl)
+
+    dup_rep = tmp_path / "dup_rep.json"
+    dup_rep.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "Overlap",
+            "catalogs": [
+                {"label": "A", "catalog": "line_a.json", "reports": ["reports/NL_rep_r2.xlsm"]},
+                {"label": "B", "catalog": "line_b.json", "reports": ["reports/NL_rep_r2.xlsm"]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    dup_res = build_board_from_manifest(dup_rep)
+    assert any("matched by multiple catalogs" in w for w in dup_res.warnings)
+
+    # Explicit non-glob missing report path must fail fast (only globs allow 0 report matches)
+    missing_rep = tmp_path / "missing_rep.json"
+    missing_rep.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "Missing Rep",
+            "catalogs": [
+                {"label": "A", "catalog": "line_a.json", "reports": ["reports/does_not_exist.xlsm"]}
+            ],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="report file not found"):
+        build_board_from_manifest(missing_rep)
+
+    # Manifest inside a directory containing glob brackets (e.g. "client [2026]") expands cleanly
+    bracket_dir = tmp_path / "client [2026]"
+    bracket_dir.mkdir()
+    b_manifest, _ = _setup_board_fixture(bracket_dir)
+    # Replace absolute template glob with relative glob so base_dir brackets are exercised
+    b_data = json.loads(b_manifest.read_text(encoding="utf-8"))
+    b_data["catalogs"][0]["templates"] = ["templates/*_blank.xlsm"]
+    b_manifest.write_text(json.dumps(b_data), encoding="utf-8")
+    b_res = build_board_from_manifest(b_manifest)
+    assert b_res.report_counts == {"Line Alpha": 1, "Line Beta": 0}

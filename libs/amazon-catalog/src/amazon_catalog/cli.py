@@ -1,4 +1,4 @@
-"""CLI for amazon-catalog (`inspect`, `import`, `diff`, `compile`, `report`, `review`)."""
+"""CLI for amazon-catalog (`inspect`, `import`, `diff`, `compile`, `report`, `review`, `board`)."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from amazon_catalog.board import build_board_from_manifest
 from amazon_catalog.catalog import Catalog
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
 from amazon_catalog.importer import import_workbook
 from amazon_catalog.profile import load_profile
 from amazon_catalog.report import parse_processing_summary
 from amazon_catalog.review import build_catalog_review
-from amazon_catalog.review_html import render_review_html
+from amazon_catalog.review_html import render_board_html, render_review_html
 from amazon_catalog.schema import load_template_schema
 
 if TYPE_CHECKING:
@@ -323,6 +324,30 @@ def _cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_board(args: argparse.Namespace) -> int:
+    result = build_board_from_manifest(Path(args.manifest))
+    board = result.board
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_board_html(board), encoding="utf-8")
+    print(
+        f"Wrote catalog board ({len(board.catalogs)} product line(s), "
+        f"{len(board.all_countries)} market(s), {board.total_sku_market_rows} SKU-market rows) "
+        f"-> {out_path}"
+    )
+    for cat in board.catalogs:
+        rep_n = result.report_counts.get(cat.catalog_name, 0)
+        print(
+            f"  - {cat.catalog_name}: {len(cat.markets)} market(s), "
+            f"{sum(m.total_skus for m in cat.markets)} rows, {rep_n} report(s)"
+        )
+        for note in cat.unmatched_inputs:
+            print(f"    [UNMATCHED] {note}")
+    for warn in result.warnings:
+        print(f"  [WARNING] {warn}")
+    return 0
+
+
 def _add_catalog_resolution_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--action", default="partial_update", choices=("partial_update", "full_update")
@@ -409,6 +434,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional Amazon Processing Summary .xlsm file(s) to overlay post-upload triage.",
     )
     p_rev.set_defaults(func=_cmd_review)
+
+    p_brd = sub.add_parser(
+        "board",
+        help="Build a unified offline HTML brand board from a declarative JSON manifest.",
+    )
+    p_brd.add_argument("manifest", help="Path to board manifest JSON.")
+    p_brd.add_argument("-o", "--output", required=True, help="Output HTML file path.")
+    p_brd.set_defaults(func=_cmd_board)
     return parser
 
 

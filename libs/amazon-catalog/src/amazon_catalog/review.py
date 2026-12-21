@@ -713,6 +713,39 @@ class CatalogReview:
         return tuple(gaps)
 
 
+@dataclass(frozen=True)
+class BoardReview:
+    """Multi-catalog brand review composing independent `CatalogReview` snapshots."""
+
+    board_name: str
+    catalogs: tuple[CatalogReview, ...]
+
+    def __post_init__(self) -> None:
+        """Enforce non-empty board name, non-empty catalogs, and unique catalog names."""
+        if not self.board_name.strip():
+            msg = "BoardReview.board_name must be non-empty."
+            raise ValueError(msg)
+        if not self.catalogs:
+            msg = "BoardReview must contain at least one CatalogReview."
+            raise ValueError(msg)
+        seen: set[str] = set()
+        for cat in self.catalogs:
+            if cat.catalog_name in seen:
+                msg = f"Duplicate catalog_name {cat.catalog_name!r} in BoardReview."
+                raise ValueError(msg)
+            seen.add(cat.catalog_name)
+
+    @property
+    def all_countries(self) -> tuple[str, ...]:
+        """Sorted union of marketplace country codes across all catalogs."""
+        return tuple(sorted({m.country for c in self.catalogs for m in c.markets}))
+
+    @property
+    def total_sku_market_rows(self) -> int:
+        """Total SKU-market rows across all catalogs and markets."""
+        return sum(m.total_skus for c in self.catalogs for m in c.markets)
+
+
 def _index_by_country[T](
     items: Sequence[T],
     *,
@@ -865,6 +898,7 @@ def _build_market_review(
 def build_catalog_review(
     catalog: Catalog,
     *,
+    catalog_name: str | None = None,
     profile: CatalogProfile | None = None,
     record_action: str = "partial_update",
     exclude_prefixes: tuple[str, ...] = (),
@@ -872,6 +906,12 @@ def build_catalog_review(
     reports: Sequence[ProcessingReport] = (),
 ) -> CatalogReview:
     """Build a pure-Python `CatalogReview` snapshot from loaded domain objects (no disk I/O)."""
+    if catalog_name is not None and not catalog_name.strip():
+        msg = "catalog_name override must be a non-empty string."
+        raise ValueError(msg)
+    resolved_name = (
+        catalog_name.strip() if catalog_name is not None else (catalog.name or "catalog")
+    )
     schema_map = _index_by_country(schemas, kind="template")
     report_map = _index_by_country(reports, kind="report")
     markets = _enumerate_markets(catalog, schema_map, report_map)
@@ -901,7 +941,7 @@ def build_catalog_review(
         for cc in markets
     )
     return CatalogReview(
-        catalog_name=catalog.name or "catalog",
+        catalog_name=resolved_name,
         record_action=record_action,
         profile_name=profile.name if profile is not None else None,
         exclude_prefixes=tuple(p.strip() for p in exclude_prefixes if p.strip()),
