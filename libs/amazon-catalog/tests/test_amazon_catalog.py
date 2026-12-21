@@ -24,10 +24,22 @@ from amazon_catalog.report import (
     parse_processing_summary,
     parse_sku_outcome,
 )
-from amazon_catalog.review import VariationFamily, build_catalog_review
+from amazon_catalog.review import (
+    ReviewSku,
+    VariationFamily,
+    amazon_product_url,
+    build_catalog_review,
+    format_size_label,
+)
 from amazon_catalog.review_html import render_review_html
-from amazon_catalog.schema import attribute_group, is_strictly_required, load_template_schema
-from amazon_catalog.validator import validate_rows
+from amazon_catalog.schema import (
+    COUNTRY_TO_AMAZON_DOMAIN,
+    MARKETPLACE_ID_TO_COUNTRY,
+    attribute_group,
+    is_strictly_required,
+    load_template_schema,
+)
+from amazon_catalog.validator import ValidationIssue, validate_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -3222,3 +3234,165 @@ def test_review_html_escaping_report_collapse_and_cli_end_to_end(
             reports=(parse_processing_summary(rep_path),),
         )
     ).startswith("<!DOCTYPE html>")
+
+
+def test_amazon_domain_parity_size_formatting_and_product_urls() -> None:
+    assert set(COUNTRY_TO_AMAZON_DOMAIN) == set(MARKETPLACE_ID_TO_COUNTRY.values())
+
+    assert format_size_label("xx_s") == "XXS"
+    assert format_size_label("x_l") == "XL"
+    assert format_size_label("3x_l") == "3XL"
+    assert format_size_label("m") == "M"
+    # Author-written XXL vs 2XL and conflict markers stay verbatim (never collapsed)
+    assert format_size_label("XXL") == "XXL"
+    assert format_size_label("2XL") == "2XL"
+    assert format_size_label("100 ml") == "100 ml"
+    assert format_size_label("L != apparel:x_l") == "L != apparel:x_l"
+
+    assert amazon_product_url("FR", "ASIN", "B0DEMO1234") == "https://www.amazon.fr/dp/B0DEMO1234"
+    assert amazon_product_url("BE", "asin", "B0DEMO1234") == "https://www.amazon.com.be/dp/B0DEMO1234"
+    assert amazon_product_url("UK", "ASIN", "B0DEMO1234") == "https://www.amazon.co.uk/dp/B0DEMO1234"
+    assert amazon_product_url("IE", "ASIN", "B0DEMO1234") == "https://www.amazon.ie/dp/B0DEMO1234"
+    assert amazon_product_url("FR", "EAN", "1234567890123") is None
+    assert amazon_product_url("FR", "ASIN", "b0demo1234") is None
+    assert amazon_product_url("SHARED", "ASIN", "B0DEMO1234") is None
+
+
+def test_variation_matrix_dimensions_collisions_sorting_and_severity() -> None:
+    # SIZE/COLOR with case-duplicate color collision ("Noir" vs "noir" at XL) + 3-level severity
+    c_xxs = ReviewSku(
+        sku="C-XXS",
+        attributes={
+            "parentage_level#1.value": "child",
+            "color#1.value": "Noir",
+            "apparel_size#1.size": "xx_s",
+            "amzn1.volt.ca.product_id_type": "ASIN",
+            "amzn1.volt.ca.product_id_value": "B0DEMO0001",
+        },
+    )
+    c_xl_1 = ReviewSku(
+        sku="C-XL-1",
+        attributes={"parentage_level#1.value": "child", "color#1.value": "Noir"},
+        excluded_attributes={"apparel_size#1.size": "x_l"},
+        upload_outcome="failed",
+    )
+    c_xl_2 = ReviewSku(
+        sku="C-XL-2",
+        attributes={"parentage_level#1.value": "child", "color#1.value": " noir "},
+        excluded_attributes={"apparel_size#1.size": "x_l"},
+    )
+    c_3xl = ReviewSku(
+        sku="C-3XL",
+        attributes={
+            "parentage_level#1.value": "child",
+            "color#1.value": "Noir",
+            "apparel_size#1.size": "3x_l",
+        },
+        validation_issues=(
+            ValidationIssue("warning", "UNMAPPED_ATTRIBUTE", "C-3XL", "x#1.value", "warn"),
+        ),
+    )
+    parent = ReviewSku(
+        sku="P-1",
+        attributes={
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "SIZE/COLOR",
+            "item_name#1.value": "Acme Briefs",
+        },
+    )
+    fam = VariationFamily(parent_sku="P-1", parent=parent, children=(c_xxs, c_xl_1, c_xl_2, c_3xl))
+    assert c_xxs.status_severity == "ok"
+    assert c_3xl.status_severity == "warning"
+    assert c_xl_1.status_severity == "error"
+    assert fam.variation_summary == "1 color · 3 sizes (XXS\u20133XL)"
+
+    mx = fam.variation_matrix
+    assert mx is not None
+    assert mx.color_labels == ("Noir",)
+    assert mx.size_columns == ("XXS", "XL", "3XL")
+    # XL slot collides both Noir and " noir " children -> (1, 2)
+    assert mx.cells == (((0,), (1, 2), (3,)),)
+
+    # SIZE-only without colors uses "All" row and natural non-apparel sort (Taille 2 < Taille 10)
+    s_fam = VariationFamily(
+        parent_sku="P-SIZE",
+        parent=ReviewSku(
+            sku="P-SIZE",
+            attributes={"parentage_level#1.value": "parent", "variation_theme#1.name": "SIZE"},
+        ),
+        children=(
+            ReviewSku(sku="S-10", attributes={"size#1.value": "Taille 10"}),
+            ReviewSku(sku="S-2A", attributes={"size#1.value": "Taille 2"}),
+            ReviewSku(sku="S-2B", attributes={"size#1.value": "taille  2"}),
+        ),
+    )
+    s_mx = s_fam.variation_matrix
+    assert s_mx is not None
+    assert s_mx.color_labels == ("All",)
+    assert s_mx.size_columns == ("Taille 2", "Taille 10")
+    assert s_mx.cells == (((1, 2), (0,)),)
+    assert s_fam.variation_summary == "2 sizes (Taille 2, Taille 10)"
+
+    # COLOR-only without sizes uses "Status" column (not "(no size)")
+    c_fam = VariationFamily(
+        parent_sku="P-COL",
+        parent=ReviewSku(
+            sku="P-COL",
+            attributes={"parentage_level#1.value": "parent", "variation_theme#1.name": "COLOR"},
+        ),
+        children=(ReviewSku(sku="C-RED", attributes={"color#1.value": "Red"}),),
+    )
+    c_mx = c_fam.variation_matrix
+    assert c_mx is not None
+    assert c_mx.color_labels == ("Red",)
+    assert c_mx.size_columns == ("Status",)
+
+    # 0-child family returns None matrix
+    empty_fam = VariationFamily(parent_sku="P-1", parent=parent, children=())
+    assert empty_fam.variation_matrix is None
+    assert not empty_fam.variation_summary
+
+
+def test_variation_matrix_html_payload() -> None:
+    cat = Catalog(
+        name="Matrix HTML",
+        items=[
+            ProductItem(
+                sku="P-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "variation_theme#1.name": "SIZE/COLOR",
+                },
+                marketplaces={"FR": {"item_name#1.value": "Acme Cotton Briefs"}},
+            ),
+            ProductItem(
+                sku="C-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "P-1",
+                    "variation_theme#1.name": "SIZE/COLOR",
+                    "color#1.value": "Black",
+                    "apparel_size#1.size": "x_l",
+                },
+                marketplaces={
+                    "FR": {
+                        "item_name#1.value": "Acme Cotton Briefs Black XL",
+                        "amzn1.volt.ca.product_id_type": "ASIN",
+                        "amzn1.volt.ca.product_id_value": "B0DEMO9999",
+                    },
+                },
+            ),
+        ],
+    )
+    html_out = render_review_html(build_catalog_review(cat, exclude_prefixes=("apparel_size#",)))
+    start_tag = '<script id="review-data" type="application/json">'
+    s_idx = html_out.index(start_tag) + len(start_tag)
+    payload = json.loads(html_out[s_idx : html_out.index("</script>", s_idx)])
+    fam_json = payload["markets"][0]["families"][0]
+    assert fam_json["summary"] == "1 color · 1 size (XL)"
+    assert fam_json["matrix"] == {"cols": ["XL"], "rows": [{"label": "Black", "cells": [[0]]}]}
+    assert fam_json["children"][0]["product_url"] == "https://www.amazon.fr/dp/B0DEMO9999"
+    assert fam_json["children"][0]["size"] == "XL"
+    assert fam_json["children"][0]["severity"] == "ok"

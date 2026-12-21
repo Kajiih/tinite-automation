@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from amazon_catalog.compiler import partition_excluded_attributes, resolve_marketplace_rows
+from amazon_catalog.schema import COUNTRY_TO_AMAZON_DOMAIN
 from amazon_catalog.validator import MAX_TITLE_MODULAR, validate_rows
 
 if TYPE_CHECKING:
@@ -27,6 +28,47 @@ if TYPE_CHECKING:
     from amazon_catalog.validator import ValidationIssue
 
 SkuRole = Literal["parent", "child", "standalone"]
+SkuSeverity = Literal["ok", "warning", "error"]
+
+_ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
+_NATURAL_TOKEN_RE = re.compile(r"(\d+)")
+
+_CANONICAL_APPAREL_DISPLAY: dict[str, str] = {
+    "6xs": "6XS",
+    "6x_s": "6XS",
+    "5xs": "5XS",
+    "5x_s": "5XS",
+    "4xs": "4XS",
+    "4x_s": "4XS",
+    "3xs": "3XS",
+    "xxxs": "3XS",
+    "3x_s": "3XS",
+    "xxx_s": "3XS",
+    "2xs": "2XS",
+    "xxs": "XXS",
+    "xx_s": "XXS",
+    "2x_s": "2XS",
+    "xs": "XS",
+    "x_s": "XS",
+    "s": "S",
+    "m": "M",
+    "l": "L",
+    "xl": "XL",
+    "x_l": "XL",
+    "2xl": "2XL",
+    "xxl": "XXL",
+    "xx_l": "2XL",
+    "2x_l": "2XL",
+    "3xl": "3XL",
+    "xxxl": "3XL",
+    "3x_l": "3XL",
+    "4xl": "4XL",
+    "4x_l": "4XL",
+    "5xl": "5XL",
+    "5x_l": "5XL",
+    "6xl": "6XL",
+    "6x_l": "6XL",
+}
 
 _SIZE_RANK: dict[str, int] = {
     "6xs": 0,
@@ -38,6 +80,7 @@ _SIZE_RANK: dict[str, int] = {
     "3xs": 3,
     "xxxs": 3,
     "3x_s": 3,
+    "xxx_s": 3,
     "2xs": 4,
     "xxs": 4,
     "xx_s": 4,
@@ -63,6 +106,8 @@ _SIZE_RANK: dict[str, int] = {
     "6xl": 14,
     "6x_l": 14,
 }
+_MIN_RANGE_SIZES = 3
+_PAIR_SIZES = 2
 _BULLET_NUM_RE = re.compile(r"^bullet_point#(\d+)\.value$")
 _SKU_SIZE_RE = re.compile(
     r"(?<![A-Za-z0-9])(6XL|5XL|4XL|3XL|2XL|XXL|XL|3XS|XXXS|2XS|XXS|XS|S|M|L)(?![A-Za-z0-9])",
@@ -78,6 +123,48 @@ _DISPOSITION_ORDER: dict[str, int] = {
 }
 _ACTIONABLE_DISPOSITIONS = frozenset({"blocking", "actionable", "pending"})
 _MIN_MARKETS_FOR_GAPS = 2
+
+
+def format_size_label(raw_size: str) -> str:
+    """Format canonical lowercase/underscore Amazon apparel tokens into readable labels."""
+    clean = raw_size.strip()
+    if not clean or " != " in clean:
+        return clean
+    collapsed = " ".join(clean.split())
+    return _CANONICAL_APPAREL_DISPLAY.get(collapsed, collapsed)
+
+
+def amazon_product_url(country: str, id_type: str, id_val: str) -> str | None:
+    """Return `https://www.amazon.<tld>/dp/<ASIN>` for a valid ASIN in a known EU marketplace."""
+    if id_type.strip().upper() != "ASIN":
+        return None
+    asin = id_val.strip()
+    if not _ASIN_RE.match(asin):
+        return None
+    domain = COUNTRY_TO_AMAZON_DOMAIN.get(country.strip().upper())
+    return f"https://{domain}/dp/{asin}" if domain is not None else None
+
+
+def _natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    parts = _NATURAL_TOKEN_RE.split(text)
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in parts
+        if isinstance(part, str) and part
+    )
+
+
+def _size_column_sort_key(
+    label: str,
+) -> tuple[int, int, tuple[tuple[int, int | str], ...], str]:
+    if label in {"(no size)", "Status"}:
+        return (3, 0, (), label)
+    if " != " in label:
+        return (2, 0, _natural_key(label), label.casefold())
+    rank = _SIZE_RANK.get(label.lower())
+    if rank is not None:
+        return (0, rank, (), label.casefold())
+    return (1, 0, _natural_key(label), label.casefold())
 
 
 def _size_sort_key(sku_obj: ReviewSku) -> tuple[str, int, str]:
@@ -313,13 +400,34 @@ class ReviewSku:
         return tuple(out)
 
     @property
+    def status_severity(self) -> SkuSeverity:
+        """Three-level status severity (`ok`, `warning`, `error`) unifying all signals."""
+        if (
+            self.has_unexplained_report_error
+            or self.upload_outcome in {"failed", "unknown"}
+            or any(i.severity == "error" for i in self.validation_issues)
+            or any(tf.disposition == "blocking" for tf in self.report_findings)
+        ):
+            return "error"
+        if any(i.severity == "warning" for i in self.validation_issues) or any(
+            tf.disposition in _ACTIONABLE_DISPOSITIONS for tf in self.report_findings
+        ):
+            return "warning"
+        return "ok"
+
+    @property
     def has_actionable_issue(self) -> bool:
         """True if this SKU has pre-upload validation issues or actionable post-upload findings."""
-        if self.validation_issues or self.has_unexplained_report_error:
-            return True
-        if self.upload_outcome in {"failed", "unknown"}:
-            return True
-        return any(tf.disposition in _ACTIONABLE_DISPOSITIONS for tf in self.report_findings)
+        return self.status_severity != "ok"
+
+
+@dataclass(frozen=True)
+class VariationMatrix:
+    """Color-by-size matrix over a `VariationFamily`'s children (indices into `children`)."""
+
+    size_columns: tuple[str, ...]
+    color_labels: tuple[str, ...]
+    cells: tuple[tuple[tuple[int, ...], ...], ...]
 
 
 @dataclass(frozen=True)
@@ -361,6 +469,82 @@ class VariationFamily:
     def all_skus(self) -> tuple[ReviewSku, ...]:
         """Parent (if present) followed by all children."""
         return (self.parent, *self.children) if self.parent is not None else self.children
+
+    @property
+    def variation_matrix(self) -> VariationMatrix | None:
+        """Color-by-size variation matrix for children, or `None` if no children/dimensions."""
+        if not self.children:
+            return None
+        parsed = [
+            (" ".join(c.color.split()), format_size_label(c.size_display[0]))
+            for c in self.children
+        ]
+        if not any(col or sz for col, sz in parsed):
+            return None
+        theme_upper = self.variation_theme.upper()
+        missing_color_lbl = (
+            "(no color)" if (any(col for col, _ in parsed) or "COLOR" in theme_upper) else "All"
+        )
+        missing_size_lbl = (
+            "(no size)" if (any(sz for _, sz in parsed) or "SIZE" in theme_upper) else "Status"
+        )
+
+        color_display_by_key: dict[str, str] = {}
+        size_display_by_key: dict[str, str] = {}
+        bucket: dict[tuple[str, str], list[int]] = {}
+        for idx, (col, sz) in enumerate(parsed):
+            ckey = col.casefold()
+            color_display_by_key.setdefault(ckey, col or missing_color_lbl)
+            slabel = sz or missing_size_lbl
+            skey = slabel if " != " in slabel else slabel.casefold()
+            size_display_by_key.setdefault(skey, slabel)
+            bucket.setdefault((ckey, skey), []).append(idx)
+
+        sorted_ckeys = sorted(color_display_by_key, key=lambda k: (not k, k))
+        sorted_skeys = sorted(
+            size_display_by_key,
+            key=lambda k: _size_column_sort_key(size_display_by_key[k]),
+        )
+        return VariationMatrix(
+            size_columns=tuple(size_display_by_key[k] for k in sorted_skeys),
+            color_labels=tuple(color_display_by_key[k] for k in sorted_ckeys),
+            cells=tuple(
+                tuple(tuple(bucket.get((ckey, skey), ())) for skey in sorted_skeys)
+                for ckey in sorted_ckeys
+            ),
+        )
+
+    @property
+    def variation_summary(self) -> str:
+        """Concise human-readable summary of color count and size range."""
+        if not self.children:
+            return ""
+        colors = {" ".join(c.color.split()).casefold() for c in self.children if c.color.strip()}
+        size_by_key: dict[str, str] = {}
+        for c in self.children:
+            lbl = format_size_label(c.size_display[0])
+            if lbl:
+                skey = lbl if " != " in lbl else lbl.casefold()
+                size_by_key.setdefault(skey, lbl)
+        sizes = sorted(size_by_key.values(), key=_size_column_sort_key)
+        parts: list[str] = []
+        if colors:
+            n_col = len(colors)
+            parts.append(f"{n_col} color" if n_col == 1 else f"{n_col} colors")
+        if sizes:
+            n_sz = len(sizes)
+            all_ranked = all(
+                " != " not in s and s.lower() in _SIZE_RANK for s in sizes
+            )
+            if n_sz >= _MIN_RANGE_SIZES and all_ranked:
+                parts.append(f"{n_sz} sizes ({sizes[0]}\u2013{sizes[-1]})")
+            elif n_sz == _PAIR_SIZES:
+                parts.append(f"2 sizes ({sizes[0]}, {sizes[1]})")
+            elif n_sz == 1:
+                parts.append(f"1 size ({sizes[0]})")
+            else:
+                parts.append(f"{n_sz} sizes")
+        return " · ".join(parts)
 
 
 @dataclass(frozen=True)

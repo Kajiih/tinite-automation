@@ -28,13 +28,22 @@ from amazon_catalog.review import (
     MarketReview,
     ReviewSku,
     VariationFamily,
+    VariationMatrix,
+    amazon_product_url,
     build_catalog_review,
+    format_size_label,
 )
 from amazon_catalog.review_html import render_review_html
-from amazon_catalog.schema import TemplateSchema, attribute_group, load_template_schema
+from amazon_catalog.schema import (
+    COUNTRY_TO_AMAZON_DOMAIN,
+    TemplateSchema,
+    attribute_group,
+    load_template_schema,
+)
 from amazon_catalog.validator import ValidationIssue, validate_rows
 
 __all__ = [
+    "COUNTRY_TO_AMAZON_DOMAIN",
     "AttributeCoverageGap",
     "Catalog",
     "CatalogProfile",
@@ -56,10 +65,13 @@ __all__ = [
     "TriagedFinding",
     "ValidationIssue",
     "VariationFamily",
+    "VariationMatrix",
+    "amazon_product_url",
     "attribute_group",
     "build_catalog_review",
     "compile_to_template",
     "diff_catalog_vs_template",
+    "format_size_label",
     "import_workbook",
     "load_profile",
     "load_template_schema",

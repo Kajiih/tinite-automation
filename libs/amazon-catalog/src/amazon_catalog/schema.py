@@ -62,6 +62,19 @@ MARKETPLACE_ID_TO_COUNTRY: dict[str, str] = {
     "A28R8C7NBKEWEA": "IE",
 }
 
+COUNTRY_TO_AMAZON_DOMAIN: dict[str, str] = {
+    "FR": "www.amazon.fr",
+    "DE": "www.amazon.de",
+    "IT": "www.amazon.it",
+    "ES": "www.amazon.es",
+    "BE": "www.amazon.com.be",
+    "NL": "www.amazon.nl",
+    "PL": "www.amazon.pl",
+    "SE": "www.amazon.se",
+    "UK": "www.amazon.co.uk",
+    "IE": "www.amazon.ie",
+}
+
 
 def normalize_attr_key(raw_attr: str) -> str:
     """Strip marketplace_id / language_tag / content_language qualifiers from a Row-5 path."""

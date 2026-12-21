@@ -7,6 +7,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from amazon_catalog.review import amazon_product_url, format_size_label
 from amazon_catalog.validator import MAX_BACKEND_KEYWORD_BYTES, MAX_HIGHLIGHT, MAX_TITLE_MODULAR
 
 if TYPE_CHECKING:
@@ -26,25 +27,27 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
     return raw.translate(_JSON_SCRIPT_ESCAPES)
 
 
-def _serialize_sku(sku: ReviewSku) -> dict[str, Any]:
+def _serialize_sku(sku: ReviewSku, country: str) -> dict[str, Any]:
     size_text, size_excl = sku.size_display
     id_type, id_val = sku.product_id
     return {
         "sku": sku.sku,
         "role": sku.role,
         "color": sku.color,
-        "size": size_text,
+        "size": format_size_label(size_text),
         "size_excl": size_excl,
         "title": sku.title,
         "highlight": sku.highlight,
         "id_type": id_type,
         "id_val": id_val,
+        "product_url": amazon_product_url(country, id_type, id_val),
         "bullets": list(sku.bullets),
         "description": sku.description,
         "manual_url": sku.manual_url,
         "kw_bytes": sku.backend_keywords_bytes,
         "outcome": sku.upload_outcome,
         "unexplained_err": sku.has_unexplained_report_error,
+        "severity": sku.status_severity,
         "has_issue": sku.has_actionable_issue,
         "val_issues": [
             {
@@ -70,13 +73,25 @@ def _serialize_sku(sku: ReviewSku) -> dict[str, Any]:
     }
 
 
-def _serialize_family(fam: VariationFamily) -> dict[str, Any]:
+def _serialize_family(fam: VariationFamily, country: str) -> dict[str, Any]:
+    mx = fam.variation_matrix
+    matrix_data: dict[str, Any] | None = None
+    if mx is not None:
+        matrix_data = {
+            "cols": list(mx.size_columns),
+            "rows": [
+                {"label": lbl, "cells": [list(c) for c in row_cells]}
+                for lbl, row_cells in zip(mx.color_labels, mx.cells, strict=True)
+            ],
+        }
     return {
         "parent_sku": fam.parent_sku,
         "missing_parent": fam.is_missing_parent,
         "theme": fam.variation_theme,
-        "parent": _serialize_sku(fam.parent) if fam.parent is not None else None,
-        "children": [_serialize_sku(c) for c in fam.children],
+        "summary": fam.variation_summary,
+        "matrix": matrix_data,
+        "parent": _serialize_sku(fam.parent, country) if fam.parent is not None else None,
+        "children": [_serialize_sku(c, country) for c in fam.children],
     }
 
 
@@ -134,8 +149,8 @@ def _serialize_market(m: MarketReview) -> dict[str, Any]:
             for i in m.unscoped_validation_issues
         ],
         "report": rep_data,
-        "families": [_serialize_family(f) for f in m.families],
-        "standalones": [_serialize_sku(s) for s in m.standalones],
+        "families": [_serialize_family(f, m.country) for f in m.families],
+        "standalones": [_serialize_sku(s, m.country) for s in m.standalones],
     }
 
 
@@ -285,6 +300,54 @@ details.family[open] > summary::before { content: "\\25BC"; }
 .triage-item.active-filter { outline: 1px solid var(--accent); background: var(--info-bg); }
 .muted { color: var(--muted); }
 .zero-cell { background: var(--err-bg); color: var(--err-fg); font-weight: 600; }
+.summary-main { display: flex; flex-direction: column; gap: .2rem; flex: 1; min-width: 0; }
+.summary-top { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.summary-title { font-weight: 400; font-size: .86rem; color: var(--text); }
+.parent-card {
+  margin: .65rem .8rem; padding: .65rem .85rem; border-radius: 6px;
+  border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  background: var(--surface-alt);
+}
+.parent-card.context-only { opacity: .72; }
+.parent-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.parent-card-title { margin-top: .35rem; font-size: .92rem; }
+.parent-details { margin-top: .65rem; padding-top: .6rem; border-top: 1px solid var(--border); }
+.matrix-wrap { margin: 0 .8rem .75rem; }
+.matrix-table {
+  width: auto; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: .82rem;
+}
+.matrix-table th, .matrix-table td {
+  padding: .28rem .4rem; text-align: center; border-bottom: 1px solid var(--border);
+}
+.matrix-table th.mx-color, .matrix-table td.mx-color {
+  position: sticky; inset-inline-start: 0; z-index: 1; background: var(--surface);
+  text-align: left; white-space: nowrap; border-right: 1px solid var(--border);
+}
+.matrix-table thead th.mx-color { z-index: 3; background: var(--surface-alt); }
+.mx-color-btn {
+  background: none; border: none; color: var(--text); cursor: pointer;
+  font: inherit; font-weight: 600; padding: 0; text-align: left;
+}
+.mx-color-btn:hover, .mx-color-btn.active { color: var(--accent); text-decoration: underline; }
+.mx-cell {
+  display: inline-block; min-width: 2.2rem; padding: .12rem .35rem; border-radius: 4px;
+  border: 1px solid transparent; cursor: pointer; font-size: .78rem; font-weight: 600;
+}
+.mx-ok { background: var(--ok-bg); color: var(--ok-fg); }
+.mx-warn { background: var(--warn-bg); color: var(--warn-fg); }
+.mx-err { background: var(--err-bg); color: var(--err-fg); }
+.mx-cell.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mx-cell.dimmed { opacity: .32; }
+.mx-empty { color: var(--muted); opacity: .45; }
+.size-excl { border-bottom: 1px dotted var(--muted); cursor: help; }
+.fam-filter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 0 .8rem .5rem;
+}
+.asin-link {
+  color: var(--accent); text-decoration: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.asin-link:hover { text-decoration: underline; }
 @container (width < 680px) {
   .sku-table thead { display: none; }
   .sku-table, .sku-table tbody, .sku-table tr, .sku-table td { display: block; width: 100%; }
@@ -558,7 +621,59 @@ _JS = """
     return "pill-muted";
   }
 
-  function buildDetailRow(s) {
+  function buildIdNode(s) {
+    if (isSafeHttps(s.product_url)) {
+      return el("a", {
+        className: "asin-link",
+        href: s.product_url,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: s.id_val,
+        onclick: function (ev) { ev.stopPropagation(); }
+      });
+    }
+    var txt = s.id_val ? ((s.id_type ? s.id_type + ": " : "") + s.id_val) : (s.id_type || "-");
+    return el("span", { text: txt });
+  }
+
+  function titleLengthPill(s) {
+    var tLen = s.title.length;
+    var tCls = !s.title || tLen > DATA.limits.title_modular ? "pill-warn" : "pill-ok";
+    var hasTitleErr = s.val_issues.some(function (i) {
+      return i.sev === "error" && (
+        i.code === "TITLE_IS_BRAND_ONLY" ||
+        i.code === "TITLE_TOO_LONG" ||
+        i.code === "TITLE_EXCEEDS_MODULAR_LIMIT"
+      );
+    });
+    if (hasTitleErr) tCls = "pill-err";
+    return pill(tLen + "/" + DATA.limits.title_modular, tCls);
+  }
+
+  function appendStatusPills(container, s) {
+    if (s.outcome) {
+      var oCls = s.outcome === "failed" || s.outcome === "unknown"
+        ? "pill-err"
+        : (s.outcome === "succeeded" ? "pill-ok" : "pill-info");
+      container.appendChild(pill(formatOutcome(s.outcome), oCls));
+    }
+    if (s.unexplained_err) {
+      container.appendChild(pill("Unexplained error", "pill-err"));
+    }
+    s.val_issues.forEach(function (i) {
+      container.appendChild(pill(i.code, i.sev === "error" ? "pill-err" : "pill-warn"));
+    });
+    var untouchedCount = 0;
+    s.rep_findings.forEach(function (f) {
+      if (f.disp === "untouched" || f.disp === "advisory") { untouchedCount += f.n; return; }
+      container.appendChild(pill(f.code + (f.n > 1 ? " x" + f.n : ""), dispPillClass(f.disp)));
+    });
+    if (untouchedCount > 0) {
+      container.appendChild(pill("+" + untouchedCount + " untouched/advisory", "pill-muted"));
+    }
+  }
+
+  function buildDetailContent(s) {
     var grid = el("div", { className: "detail-grid" });
 
     var copyBox = el("div", { className: "detail-box" }, el("h4", { text: "Copy & Compliance" }));
@@ -581,7 +696,7 @@ _JS = """
         manLine.appendChild(el("a", {
           href: s.manual_url,
           target: "_blank",
-          rel: "noopener",
+          rel: "noopener noreferrer",
           text: s.manual_url
         }));
       } else {
@@ -639,34 +754,44 @@ _JS = """
     });
     allDet.appendChild(el("table", null, atb));
 
-    return el("tr", { className: "detail-row" }, el("td", { colspan: "5" }, grid, allDet));
+    return el("div", null, grid, allDet);
   }
 
-  function buildSkuRow(s) {
-    var roleBadge = s.role === "parent"
-      ? pill("Parent", "pill-info")
-      : (s.role === "child" ? pill("Child", "pill-muted") : pill("Standalone", "pill-muted"));
+  function buildDetailRow(s) {
+    return el("tr", { className: "detail-row" }, el("td", { colspan: "5" }, buildDetailContent(s)));
+  }
+
+  function buildSkuRow(s, opts) {
+    var showRole = !opts || opts.showRole !== false;
+    var skuCell = el("td", { className: "sku-col" });
+    if (showRole) {
+      var roleBadge = s.role === "parent"
+        ? pill("Parent", "pill-info")
+        : (s.role === "child" ? pill("Child", "pill-muted") : pill("Standalone", "pill-muted"));
+      skuCell.appendChild(roleBadge);
+      skuCell.appendChild(document.createTextNode(" "));
+    }
+    skuCell.appendChild(el("span", { text: s.sku }));
+
     var sizeCell = el("td");
-    var cs = [s.color, s.size].filter(Boolean).join(" · ");
-    sizeCell.appendChild(el("span", { text: cs || "-" }));
-    if (s.size && s.size_excl) {
-      sizeCell.appendChild(el("span", null, " ", pill("excluded", "pill-muted")));
+    if (s.color) sizeCell.appendChild(el("span", { text: s.color }));
+    if (s.color && s.size) sizeCell.appendChild(document.createTextNode(" · "));
+    if (s.size) {
+      var szProps = s.size_excl
+        ? {
+          className: "size-excl",
+          title: "Display size from excluded attribute (omitted from upload)",
+          text: s.size
+        }
+        : { text: s.size };
+      sizeCell.appendChild(el("span", szProps));
+    } else if (!s.color) {
+      sizeCell.appendChild(el("span", { text: "-" }));
     }
 
     var titleCell = el("td");
-    var tLen = s.title.length;
-    var tCls = !s.title || tLen > DATA.limits.title_modular ? "pill-warn" : "pill-ok";
-    var hasTitleErr = s.val_issues.some(function (i) {
-      return i.sev === "error" && (
-        i.code === "TITLE_IS_BRAND_ONLY" ||
-        i.code === "TITLE_TOO_LONG" ||
-        i.code === "TITLE_EXCEEDS_MODULAR_LIMIT"
-      );
-    });
-    if (hasTitleErr) tCls = "pill-err";
-    var tPill = pill(tLen + "/" + DATA.limits.title_modular, tCls);
     titleCell.appendChild(
-      el("div", null, el("span", { text: s.title || "(no title)" }), " ", tPill)
+      el("div", null, el("span", { text: s.title || "(no title)" }), " ", titleLengthPill(s))
     );
     if (s.highlight) {
       var hCls = s.highlight.length > DATA.limits.highlight ? "pill-err" : "pill-muted";
@@ -676,28 +801,8 @@ _JS = """
       );
     }
 
-    var idText = s.id_val ? ((s.id_type ? s.id_type + ": " : "") + s.id_val) : (s.id_type || "-");
     var statusCell = el("td");
-    if (s.outcome) {
-      var oCls = s.outcome === "failed" || s.outcome === "unknown"
-        ? "pill-err"
-        : (s.outcome === "succeeded" ? "pill-ok" : "pill-info");
-      statusCell.appendChild(pill(formatOutcome(s.outcome), oCls));
-    }
-    if (s.unexplained_err) {
-      statusCell.appendChild(pill("Unexplained error", "pill-err"));
-    }
-    s.val_issues.forEach(function (i) {
-      statusCell.appendChild(pill(i.code, i.sev === "error" ? "pill-err" : "pill-warn"));
-    });
-    var untouchedCount = 0;
-    s.rep_findings.forEach(function (f) {
-      if (f.disp === "untouched" || f.disp === "advisory") { untouchedCount += f.n; return; }
-      statusCell.appendChild(pill(f.code + (f.n > 1 ? " x" + f.n : ""), dispPillClass(f.disp)));
-    });
-    if (untouchedCount > 0) {
-      statusCell.appendChild(pill("+" + untouchedCount + " untouched/advisory", "pill-muted"));
-    }
+    appendStatusPills(statusCell, s);
 
     var detailRow = null;
     var tr = el("tr", {
@@ -708,13 +813,302 @@ _JS = """
         else { detailRow = buildDetailRow(s); tr.insertAdjacentElement("afterend", detailRow); }
       }
     },
-      el("td", { className: "sku-col" }, roleBadge, " ", el("span", { text: s.sku })),
+      skuCell,
       sizeCell,
       titleCell,
-      el("td", { className: "sku-col", text: idText }),
+      el("td", { className: "sku-col" }, buildIdNode(s)),
       statusCell
     );
+    if (opts && opts.autoExpand) {
+      detailRow = buildDetailRow(s);
+      return [tr, detailRow];
+    }
     return tr;
+  }
+
+  function buildParentCard(fam, parentMatches) {
+    if (fam.missing_parent || !fam.parent) {
+      var mTxt = "Parent SKU " + fam.parent_sku + " is missing from this market's catalog.";
+      return el("div", { className: "banner", style: "margin:.65rem .8rem", text: mTxt });
+    }
+    var p = fam.parent;
+    var card = el("div", { className: "parent-card" + (parentMatches ? "" : " context-only") });
+    var head = el("div", { className: "parent-card-head" },
+      pill("Parent Listing", "pill-info"),
+      el("strong", { className: "sku-col", text: p.sku })
+    );
+    if (isSafeHttps(p.product_url)) {
+      head.appendChild(el("span", { className: "muted", text: "ASIN:" }));
+      head.appendChild(buildIdNode(p));
+    } else if (p.id_val) {
+      head.appendChild(buildIdNode(p));
+    } else {
+      var noAsinTip = "Omitted from catalog.json to avoid Amazon 101077/100835; " +
+        "open any child ASIN link to view the live family on Amazon.";
+      head.appendChild(el("span", {
+        className: "pill pill-muted",
+        title: noAsinTip,
+        text: "No Parent ASIN (omitted for upload)"
+      }));
+    }
+    appendStatusPills(head, p);
+    var detMount = null;
+    var detBtn = el("button", {
+      type: "button",
+      className: "btn",
+      style: "margin-left:auto",
+      text: "Show parent details",
+      onclick: function () {
+        if (detMount) {
+          detMount.remove();
+          detMount = null;
+          detBtn.textContent = "Show parent details";
+        } else {
+          detMount = el("div", { className: "parent-details" }, buildDetailContent(p));
+          card.appendChild(detMount);
+          detBtn.textContent = "Hide parent details";
+        }
+      }
+    });
+    head.appendChild(detBtn);
+    card.appendChild(head);
+
+    card.appendChild(el(
+      "div",
+      { className: "parent-card-title" },
+      el("span", { text: p.title || "(no parent title)" }),
+      " ",
+      titleLengthPill(p)
+    ));
+    if (p.highlight) {
+      var hCls = p.highlight.length > DATA.limits.highlight ? "pill-err" : "pill-muted";
+      var hPill = pill(p.highlight.length + "/" + DATA.limits.highlight, hCls);
+      card.appendChild(
+        el("div", { className: "hl-line" }, el("span", { text: p.highlight }), " ", hPill)
+      );
+    }
+    return card;
+  }
+
+  function cellSeverity(children, idxs) {
+    if (idxs.length > 1) return "error";
+    var hasErr = idxs.some(function (i) { return children[i].severity === "error"; });
+    if (hasErr) return "error";
+    var hasWarn = idxs.some(function (i) { return children[i].severity === "warning"; });
+    return hasWarn ? "warning" : "ok";
+  }
+
+  function buildFamilyBlock(fam, m, filtering) {
+    var parentMatches = fam.parent ? skuMatchesFilter(fam.parent) : false;
+    var matchedChildIdx = Object.create(null);
+    var matchedChildCount = 0;
+    fam.children.forEach(function (c, i) {
+      if (skuMatchesFilter(c)) {
+        matchedChildIdx[i] = true;
+        matchedChildCount += 1;
+      }
+    });
+    var totalMatched = (parentMatches ? 1 : 0) + matchedChildCount;
+    if (filtering && totalMatched === 0) return { block: null, shown: 0 };
+
+    var allRows = (fam.parent ? [fam.parent] : []).concat(fam.children);
+    var issueSkus = allRows.filter(function (r) { return r.has_issue; }).length;
+    var issPill = issueSkus > 0
+      ? pill(plural(issueSkus, "SKU", "SKUs") + " with issues", "pill-warn")
+      : pill("Clean", "pill-ok");
+
+    var sumTop = el("div", { className: "summary-top" },
+      fam.missing_parent ? pill("MISSING PARENT", "pill-err") : pill("Parent", "pill-info"),
+      el("span", { className: "sku-col", text: fam.parent_sku }),
+      fam.parent && isSafeHttps(fam.parent.product_url) ? buildIdNode(fam.parent) : null,
+      fam.theme ? pill(fam.theme, "pill-muted") : null,
+      fam.summary ? pill(fam.summary, "pill-muted") : null,
+      pill(plural(fam.children.length, "child", "children"), "pill-info"),
+      issPill
+    );
+    var sumMain = el("div", { className: "summary-main" }, sumTop);
+    if (fam.parent && fam.parent.title) {
+      sumMain.appendChild(el(
+        "div",
+        { className: "summary-title" },
+        el("span", { text: fam.parent.title }),
+        " ",
+        titleLengthPill(fam.parent)
+      ));
+    }
+
+    var isOpen = (filtering || m.families.length <= 2) ? "" : null;
+    var det = el("details", { className: "family", open: isOpen }, el("summary", null, sumMain));
+    det.appendChild(buildParentCard(fam, parentMatches));
+
+    if (!fam.children.length) return { block: det, shown: totalMatched };
+
+    var famState = { filterIndices: null, filterLabel: "", activeKey: "" };
+    var matrixMount = el("div");
+    var filterBarMount = el("div");
+    var tableMount = el("div");
+    det.appendChild(matrixMount);
+    det.appendChild(filterBarMount);
+    det.appendChild(tableMount);
+
+    function renderFamilyBody() {
+      matrixMount.textContent = "";
+      filterBarMount.textContent = "";
+      tableMount.textContent = "";
+
+      if (fam.matrix) {
+        var mx = fam.matrix;
+        var headCells = [el("th", { scope: "col", className: "mx-color", text: "Color / Variant" })]
+          .concat(mx.cols.map(function (col) { return el("th", { scope: "col", text: col }); }));
+        var mtb = el("tbody");
+        mx.rows.forEach(function (row, rIdx) {
+          var rowIdxs = [];
+          row.cells.forEach(function (c) { c.forEach(function (ci) { rowIdxs.push(ci); }); });
+          var rowKey = "row:" + rIdx;
+          var rBtn = el("button", {
+            type: "button",
+            className: "mx-color-btn" + (famState.activeKey === rowKey ? " active" : ""),
+            "aria-pressed": famState.activeKey === rowKey ? "true" : "false",
+            text: row.label + " (" + rowIdxs.length + ")",
+            onclick: function () {
+              if (famState.activeKey === rowKey) {
+                famState.filterIndices = null;
+                famState.filterLabel = "";
+                famState.activeKey = "";
+              } else {
+                famState.filterIndices = rowIdxs;
+                famState.filterLabel = row.label === "All"
+                  ? "All children"
+                  : ("Color: " + row.label);
+                famState.activeKey = rowKey;
+              }
+              renderFamilyBody();
+            }
+          });
+          var trCells = [el("th", { scope: "row", className: "mx-color" }, rBtn)];
+          row.cells.forEach(function (idxs, cIdx) {
+            if (!idxs.length) {
+              trCells.push(el("td", null, el("span", { className: "mx-empty", text: "—" })));
+              return;
+            }
+            var sev = cellSeverity(fam.children, idxs);
+            var sevCls = sev === "error" ? "mx-err" : (sev === "warning" ? "mx-warn" : "mx-ok");
+            var cls = "mx-cell " + sevCls;
+            var cellKey = "cell:" + rIdx + ":" + cIdx;
+            if (famState.activeKey === cellKey) cls += " active";
+            var anyMatch = idxs.some(function (ci) { return !!matchedChildIdx[ci]; });
+            if (filtering && !anyMatch) cls += " dimmed";
+            var sym = idxs.length > 1
+              ? (idxs.length + "x")
+              : (sev === "error" ? "✕" : (sev === "warning" ? "!" : "✓"));
+            var tip = idxs.map(function (ci) { return fam.children[ci].sku; }).join(", ");
+            var cBtn = el("button", {
+              type: "button",
+              className: cls,
+              "aria-pressed": famState.activeKey === cellKey ? "true" : "false",
+              title: row.label + " · " + mx.cols[cIdx] + ": " + tip,
+              text: sym,
+              onclick: function () {
+                if (famState.activeKey === cellKey) {
+                  famState.filterIndices = null;
+                  famState.filterLabel = "";
+                  famState.activeKey = "";
+                } else {
+                  famState.filterIndices = idxs;
+                  famState.filterLabel = row.label + " · " + mx.cols[cIdx];
+                  famState.activeKey = cellKey;
+                }
+                renderFamilyBody();
+              }
+            });
+            trCells.push(el("td", null, cBtn));
+          });
+          mtb.appendChild(el("tr", null, trCells));
+        });
+        var mxTbl = el(
+          "table",
+          { className: "matrix-table" },
+          el("thead", null, el("tr", null, headCells)),
+          mtb
+        );
+        matrixMount.appendChild(el(
+          "div",
+          { className: "matrix-wrap" },
+          el("div", {
+            className: "table-wrapper",
+            tabindex: "0",
+            role: "region",
+            "aria-label": "Variation matrix for " + fam.parent_sku
+          }, mxTbl)
+        ));
+      }
+
+      var candidateIdxs = famState.filterIndices
+        ? famState.filterIndices
+        : fam.children.map(function (_, i) { return i; });
+      var visibleIdxs = candidateIdxs.filter(function (ci) { return !!matchedChildIdx[ci]; });
+
+      if (famState.filterLabel) {
+        filterBarMount.appendChild(el("div", { className: "fam-filter-bar" },
+          pill("Variation filter: " + famState.filterLabel, "pill-info"),
+          el("button", {
+            type: "button",
+            className: "btn",
+            text: "Show all children",
+            onclick: function () {
+              famState.filterIndices = null;
+              famState.filterLabel = "";
+              famState.activeKey = "";
+              renderFamilyBody();
+            }
+          })
+        ));
+      }
+
+      if (!visibleIdxs.length) {
+        var hiddenMsg = famState.filterIndices && filtering
+          ? "Selected variation is hidden by active toolbar filters."
+          : (filtering
+            ? "No child SKUs match active toolbar filters."
+            : "No child SKUs match.");
+        var notice = el(
+          "div",
+          { className: "fam-filter-bar muted" },
+          el("span", { text: hiddenMsg })
+        );
+        if (filtering) {
+          notice.appendChild(el("button", {
+            type: "button",
+            className: "btn",
+            text: "Clear toolbar filters",
+            onclick: function () {
+              state.query = "";
+              state.issuesOnly = false;
+              state.skuFilterSet = null;
+              state.skuFilterLabel = "";
+              renderControls();
+              renderMarket();
+            }
+          }));
+        }
+        tableMount.appendChild(notice);
+        return;
+      }
+
+      var autoExp = !!(famState.filterIndices && visibleIdxs.length === 1);
+      var rowNodes = [];
+      visibleIdxs.forEach(function (ci) {
+        var built = buildSkuRow(fam.children[ci], { showRole: false, autoExpand: autoExp });
+        if (Array.isArray(built)) built.forEach(function (n) { rowNodes.push(n); });
+        else rowNodes.push(built);
+      });
+      var tbody = el("tbody", null, rowNodes);
+      var tbl = el("table", { className: "sku-table" }, skuTableHead(), tbody);
+      tableMount.appendChild(el("div", { className: "table-wrapper" }, tbl));
+    }
+
+    renderFamilyBody();
+    return { block: det, shown: totalMatched };
   }
 
   function renderControls() {
@@ -900,29 +1294,11 @@ _JS = """
     var blocks = [];
 
     m.families.forEach(function (fam) {
-      var rows = (fam.parent ? [fam.parent] : []).concat(fam.children);
-      var visible = rows.filter(skuMatchesFilter);
-      if (filtering && !visible.length) return;
-      shown += visible.length;
-
-      var issueSkus = rows.filter(function (r) { return r.has_issue; }).length;
-      var issPill = issueSkus > 0
-        ? pill(plural(issueSkus, "SKU", "SKUs") + " with issues", "pill-warn")
-        : pill("Clean", "pill-ok");
-      var isOpen = (filtering || m.families.length <= 2) ? "" : null;
-      var det = el("details", { className: "family", open: isOpen },
-        el("summary", null,
-          el("span", { className: "sku-col", text: fam.parent_sku }),
-          fam.missing_parent ? pill("MISSING PARENT", "pill-err") : null,
-          fam.theme ? pill(fam.theme, "pill-muted") : null,
-          pill(plural(fam.children.length, "child", "children"), "pill-info"),
-          issPill
-        )
-      );
-      var tb = el("tbody", null, visible.map(buildSkuRow));
-      var tbl = el("table", { className: "sku-table" }, skuTableHead(), tb);
-      det.appendChild(el("div", { className: "table-wrapper" }, tbl));
-      blocks.push(det);
+      var built = buildFamilyBlock(fam, m, filtering);
+      if (built.block) {
+        shown += built.shown;
+        blocks.push(built.block);
+      }
     });
 
     if (m.standalones.length) {
@@ -940,7 +1316,7 @@ _JS = """
             sIssPill
           )
         );
-        var stb = el("tbody", null, visStand.map(buildSkuRow));
+        var stb = el("tbody", null, visStand.map(function (s) { return buildSkuRow(s); }));
         var stbl = el("table", { className: "sku-table" }, skuTableHead(), stb);
         sDet.appendChild(el("div", { className: "table-wrapper" }, stbl));
         blocks.push(sDet);
