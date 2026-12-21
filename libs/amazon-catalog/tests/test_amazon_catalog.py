@@ -24,6 +24,8 @@ from amazon_catalog.report import (
     parse_processing_summary,
     parse_sku_outcome,
 )
+from amazon_catalog.review import VariationFamily, build_catalog_review
+from amazon_catalog.review_html import render_review_html
 from amazon_catalog.schema import attribute_group, is_strictly_required, load_template_schema
 from amazon_catalog.validator import validate_rows
 
@@ -2843,3 +2845,380 @@ def test_validator_catches_brand_only_titles(
     assert bool(matches) is expect_error
     if matches:
         assert matches[0].severity == "error"
+
+
+def test_validate_rows_without_schema_runs_schema_independent_checks() -> None:
+    issues = validate_rows(
+        [
+            {
+                "contribution_sku#1.value": "SKU-P",
+                "parentage_level#1.value": "parent",
+                "amzn1.volt.ca.product_id_type": "EAN",
+                "amzn1.volt.ca.product_id_value": "1234567890123",
+                "brand#1.value": "Acme",
+                "item_name#1.value": "Acme (Black, M)",
+                "manufacturer#1.value": "12345",
+            },
+            {
+                "contribution_sku#1.value": "SKU-C",
+                "parentage_level#1.value": "child",
+                "brand#1.value": "Acme",
+                "item_name#1.value": "A" * 80,
+                "title_differentiation#1.value": "Soft Cotton",
+                "fulfillment_availability#1.fulfillment_channel_code": "AMAZON_EU",
+                "fulfillment_availability#1.quantity": 5,
+                "item_weight#1.value": 50,
+            },
+        ],
+        schema=None,
+    )
+    by_sku_code = {(i.sku, i.code): i.severity for i in issues}
+    assert by_sku_code["SKU-P", "TITLE_IS_BRAND_ONLY"] == "error"
+    assert by_sku_code["SKU-P", "PARENT_HAS_GTIN"] == "error"
+    assert by_sku_code["SKU-P", "NUMERIC_MANUFACTURER"] == "warning"
+    assert by_sku_code["SKU-C", "TITLE_EXCEEDS_MODULAR_LIMIT"] == "error"
+    assert by_sku_code["SKU-C", "FBA_WITH_QUANTITY"] == "error"
+    assert by_sku_code["SKU-C", "INCOMPLETE_ITEM_WEIGHT"] == "error"
+
+
+def test_build_catalog_review_hierarchy_gaps_exclusions_and_edge_cases(tmp_path: Path) -> None:
+    # Asymmetric multi-market catalog covering:
+    # - excluded apparel_size# still displayed with is_excluded=True + size conflict surfaced
+    # - canonical size ordering (XXS < M < XL)
+    # - brand-only title caught even without a template (excluded from titles_ok_count)
+    # - orphan child (missing parent SKU) + child with empty parent_sku
+    # - duplicate parent SKU preserved instead of clobbered
+    # - cross-market coverage gap (weave_type filled 100% in FR, 0% in NL)
+    # - parent-only market (DE) safe against sellable == 0 ZeroDivisionError
+    cat = Catalog(
+        name="Review Demo",
+        items=[
+            ProductItem(
+                sku="PARENT-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "variation_theme#1.name": "SIZE/COLOR",
+                    "brand#1.value": "Acme",
+                },
+                marketplaces={
+                    "FR": {"item_name#1.value": "Acme Cotton Briefs"},
+                    "NL": {"item_name#1.value": "Acme"},  # brand-only error without template!
+                    "DE": {"item_name#1.value": "Acme Baumwolle Slip"},
+                },
+            ),
+            # Duplicate parent row in FR to prove preservation
+            ProductItem(
+                sku="PARENT-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "parent",
+                    "brand#1.value": "Acme",
+                },
+                marketplaces={"FR": {"item_name#1.value": "Acme Cotton Briefs Copy"}},
+            ),
+            ProductItem(
+                sku="CHILD-XL",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+                    "brand#1.value": "Acme",
+                    "color#1.value": "Black",
+                    "size#1.value": "XL",
+                    "apparel_size#1.size": "x_l",  # canonical equivalent of XL -> no conflict!
+                },
+                marketplaces={
+                    "FR": {
+                        "item_name#1.value": "Acme Cotton Briefs Black XL",
+                        "weave_type#1.value": "Jersey",
+                        "bullet_point#1.value": "Soft cotton",
+                        "compliance_media[content_type=user_manual]#1.source_location": (
+                            "https://cdn.example.com/fr.pdf"
+                        ),
+                    },
+                    "NL": {
+                        "item_name#1.value": "Acme Katoen Slip Zwart XL",
+                        "size#1.value": "L",  # disagrees with excluded apparel_size#1.size="x_l"
+                    },
+                },
+            ),
+            ProductItem(
+                sku="CHILD-XXS",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+                    "brand#1.value": "Acme",
+                    "color#1.value": "Black",
+                    "apparel_size#1.size": "XXS",
+                },
+                marketplaces={
+                    "FR": {
+                        "item_name#1.value": "Acme Cotton Briefs Black XXS",
+                        "weave_type#1.value": "Jersey",
+                    },
+                    "NL": {"item_name#1.value": "Acme Katoen Slip Zwart XXS"},
+                },
+            ),
+            # Orphan child referencing absent parent + child with empty parent_sku
+            ProductItem(
+                sku="ORPHAN-1",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "child_parent_sku_relationship#1.parent_sku": "GHOST-PARENT",
+                    "brand#1.value": "Acme",
+                },
+                marketplaces={"FR": {"item_name#1.value": "Acme Orphan Item"}},
+            ),
+            ProductItem(
+                sku="ORPHAN-EMPTY",
+                product_type="UNDERPANTS",
+                shared={
+                    "parentage_level#1.value": "child",
+                    "brand#1.value": "Acme",
+                },
+                marketplaces={"FR": {"item_name#1.value": "Acme Unlinked Child"}},
+            ),
+        ],
+    )
+
+    # Unmatched ES report warns in unmatched_inputs instead of crashing
+    es_rep = ProcessingReport(
+        path=tmp_path / "es_rep.xlsm",
+        country="ES",
+        timestamp="",
+        processed_count=1,
+        succeeded_count=1,
+        succeeded_with_other_errors_count=0,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(),
+        findings=(),
+    )
+    review = build_catalog_review(
+        cat,
+        exclude_prefixes=("apparel_size#",),
+        reports=(es_rep,),
+    )
+    assert [m.country for m in review.markets] == ["DE", "FR", "NL"]
+    assert len(review.unmatched_inputs) == 1
+    assert "es_rep.xlsm" in review.unmatched_inputs[0]
+
+    by_cc = {m.country: m for m in review.markets}
+    # DE is parent-only (sellable == 0) — safe counts
+    assert len(by_cc["DE"].sellable_skus) == 0
+    assert by_cc["DE"].sellable_bullets_count == 0
+
+    # NL brand-only title caught with schema=None and excluded from titles_ok_count
+    nl = by_cc["NL"]
+    assert nl.template_name is None
+    assert nl.validation_error_count >= 1
+    assert nl.titles_ok_count == 2  # only the 2 children, NOT brand-only PARENT-1
+    nl_xl = next(s for s in nl.all_skus if s.sku == "CHILD-XL")
+    assert nl_xl.size_display == ("L != apparel:x_l", True)
+
+    # FR: XL == apparel:x_l (no false conflict), canonical size order (XXS before XL),
+    # duplicate parent preserved WITHOUT double-counting DUPLICATE_SKU error,
+    # both orphan families marked missing_parent=True
+    fr = by_cc["FR"]
+    assert fr.parent_count == 2  # both PARENT-1 rows preserved
+    assert fr.families[0].parent is not None
+    p1_errs = sum(1 for i in fr.families[0].parent.validation_issues if i.severity == "error")
+    assert any(i.code == "DUPLICATE_SKU" for i in fr.families[0].parent.validation_issues)
+    # Verify market error count matches validate_rows 1-to-1 (not doubled by duplicate PARENT-1)
+    assert fr.validation_error_count == p1_errs + sum(
+        1
+        for s in fr.all_skus
+        if s.sku != "PARENT-1"
+        for i in s.validation_issues
+        if i.severity == "error"
+    )
+    primary_fam = fr.families[0]
+    assert [c.sku for c in primary_fam.children] == ["CHILD-XXS", "CHILD-XL"]
+    assert primary_fam.children[0].size_display == ("XXS", True)
+    assert primary_fam.children[1].size_display == ("XL", False)
+    missing_fams = {f.parent_sku: f for f in fr.families if f.is_missing_parent}
+    assert set(missing_fams) == {"GHOST-PARENT", "(missing parent_sku)"}
+
+    # Cross-market coverage gaps detect weave_type#1.value (FR > 0%, NL 0%; DE has 0 sellable)
+    gaps = {g.attribute: g for g in review.attribute_coverage_gaps}
+    assert "weave_type#1.value" in gaps
+    assert gaps["weave_type#1.value"].fill_by_market["FR"] == pytest.approx(50.0)
+    assert gaps["weave_type#1.value"].fill_by_market["NL"] == pytest.approx(0.0)
+    assert "DE" not in gaps["weave_type#1.value"].fill_by_market
+
+    # Value-object invariants and fail-fast duplicate / UNKNOWN country checks
+    with pytest.raises(ValueError, match="cannot be empty"):
+        VariationFamily(parent_sku="X", parent=None, children=())
+    dup_es = ProcessingReport(
+        path=tmp_path / "es_dup.xlsm",
+        country="ES",
+        timestamp="",
+        processed_count=0,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=0,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(),
+        findings=(),
+    )
+    with pytest.raises(ValueError, match="Duplicate report"):
+        build_catalog_review(cat, reports=(es_rep, dup_es))
+    unk_rep = ProcessingReport(
+        path=tmp_path / "unk.xlsm",
+        country="UNKNOWN",
+        timestamp="",
+        processed_count=0,
+        succeeded_count=0,
+        succeeded_with_other_errors_count=0,
+        failed_count=0,
+        warnings_count=0,
+        sku_statuses=(),
+        findings=(),
+    )
+    with pytest.raises(ValueError, match="unknown marketplace country"):
+        build_catalog_review(cat, reports=(unk_rep,))
+
+    # Shared-only catalog falls back cleanly to "SHARED"
+    shared_cat = Catalog(
+        name="Shared Only",
+        items=[
+            ProductItem(
+                sku="S1",
+                product_type="UNDERPANTS",
+                shared={"item_name#1.value": "Shared Item"},
+            ),
+        ],
+    )
+    shared_rev = build_catalog_review(shared_cat)
+    assert [m.country for m in shared_rev.markets] == ["SHARED"]
+
+
+def test_review_html_escaping_report_collapse_and_cli_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tpl_path = _make_feed256_template(tmp_path / "nl_tpl.xlsm")
+    rep_path = _make_triage_summary_workbook(
+        tmp_path / "nl_report.xlsm",
+        mkt_id="A1805IZSGTT6HS",
+        lang="nl_NL",
+        data_rows_xml=(
+            '<row r="7">'
+            '<c r="A7" t="inlineStr"><is><t>SUCCES (ANDERE FOUT)</t></is></c>'
+            '<c r="B7"><v>3</v></c>'
+            '<c r="D7" t="inlineStr"><is><t>SKU-HTML</t></is></c>'
+            '<c r="J7" t="inlineStr"><is><t>https://cdn.example.com/nl.pdf</t></is></c>'
+            "</row>"
+            '<row r="8">'
+            '<c r="A8" t="inlineStr"><is><t>SUCCES (ANDERE FOUT)</t></is></c>'
+            '<c r="B8"><v>1</v></c>'
+            '<c r="D8" t="inlineStr"><is><t>SKU-UNTOUCHED</t></is></c>'
+            "</row>"
+            '<row r="9">'
+            '<c r="A9" t="inlineStr"><is><t>SUCCES (ANDERE FOUT)</t></is></c>'
+            '<c r="B9"><v>1</v></c>'
+            '<c r="D9" t="inlineStr"><is><t>SKU-UNEXPLAINED</t></is></c>'
+            "</row>"
+            '<row r="10">'
+            '<c r="A10" t="inlineStr"><is><t>FOUT</t></is></c>'
+            '<c r="B10"><v>1</v></c>'
+            '<c r="D10" t="inlineStr"><is><t>SKU-ONLY-IN-REPORT</t></is></c>'
+            "</row>"
+        ),
+        summary_counts=(4, 0, 3, 1, 0),
+        finding_rows=[
+            ("100907", "Error", "NL", "Empty sibling", "Warranty (K7)", "SKU-HTML"),
+            ("100907", "Error", "NL", "Submitted manual error", "Manual (J7)", "SKU-HTML"),
+            ("90248", "Error", "NL", "Untouched size", "SizeHt (G8)", "SKU-UNTOUCHED"),
+        ],
+    )
+    cat_path = tmp_path / "catalog.json"
+    cat = Catalog(
+        name="XSS </script> & Demo",
+        items=[
+            ProductItem(
+                sku="SKU-HTML",
+                product_type="SANITARY_NAPKIN",
+                shared={
+                    "brand#1.value": "Acme",
+                    "item_name#1.value": "Acme Pads </script><img src=x onerror=alert(1)>\u2028",
+                    "compliance_media[content_type=user_manual]#1.source_location": (
+                        "javascript:alert(1)"
+                    ),
+                },
+                marketplaces={"NL": {"bullet_point#1.value": "Line 1 & Line 2"}},
+            ),
+            ProductItem(
+                sku="SKU-UNTOUCHED",
+                product_type="SANITARY_NAPKIN",
+                shared={},
+                marketplaces={"NL": {"item_name#1.value": "Acme Clean Pads"}},
+            ),
+            ProductItem(
+                sku="SKU-UNEXPLAINED",
+                product_type="SANITARY_NAPKIN",
+                shared={},
+                marketplaces={"NL": {"item_name#1.value": "Acme Unexplained Pads"}},
+            ),
+        ],
+    )
+    cat.save_json(cat_path)
+    out_html = tmp_path / "out" / "review.html"
+
+    # CLI must exit 0 even when report has failed SKUs and catalog has validation issues
+    rc = cli_main([
+        "review",
+        str(cat_path),
+        "-o",
+        str(out_html),
+        "--template",
+        str(tpl_path),
+        "--report",
+        str(rep_path),
+    ])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "Wrote catalog review for 1 market(s)" in stdout
+    assert out_html.exists()
+
+    html_text = out_html.read_text(encoding="utf-8")
+    assert '<meta name="color-scheme" content="light dark">' in html_text
+    assert "<noscript>" in html_text
+    assert 'type="module"' not in html_text
+    # Raw </script> inside user title must be escaped in both <title> and JSON island
+    assert html_text.count("</script>") == 2
+    assert "\\u003c/script\\u003e" in html_text
+    assert "\\u2028" in html_text
+
+    # Verify JSON island parses cleanly and captures collapsed findings + report_only_skus
+    start_tag = '<script id="review-data" type="application/json">'
+    s_idx = html_text.index(start_tag) + len(start_tag)
+    payload = json.loads(html_text[s_idx : html_text.index("</script>", s_idx)])
+    assert len(payload["markets"]) == 1
+    nl_m = payload["markets"][0]
+    assert nl_m["report"]["report_only_skus"] == ["SKU-ONLY-IN-REPORT"]
+
+    by_sku = {s["sku"]: s for s in nl_m["standalones"]}
+    # SKU-HTML collapsed 2x 100907 rows into 1 finding preferring cell_submitted J7
+    f_100907 = [f for f in by_sku["SKU-HTML"]["rep_findings"] if f["code"] == "100907"]
+    assert len(f_100907) == 1
+    assert f_100907[0]["n"] == 2
+    assert f_100907[0]["msg"] == "Submitted manual error"
+    assert by_sku["SKU-HTML"]["has_issue"] is True
+    # SKU-UNTOUCHED has only an untouched 90248 finding -> must NOT trigger has_issue
+    assert by_sku["SKU-UNTOUCHED"]["has_issue"] is False
+    # SKU-UNEXPLAINED has SUCCES (ANDERE FOUT) + error_count=1 with 0 findings -> MUST trigger!
+    assert by_sku["SKU-UNEXPLAINED"]["unexplained_err"] is True
+    assert by_sku["SKU-UNEXPLAINED"]["has_issue"] is True
+
+    # Direct render_review_html matches CLI output contract
+    assert render_review_html(
+        build_catalog_review(
+            cat,
+            schemas=(load_template_schema(tpl_path),),
+            reports=(parse_processing_summary(rep_path),),
+        )
+    ).startswith("<!DOCTYPE html>")

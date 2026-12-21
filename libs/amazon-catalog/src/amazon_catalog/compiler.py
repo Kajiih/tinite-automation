@@ -53,20 +53,52 @@ _PROTECTED_ROW_KEYS: frozenset[str] = frozenset({
 })
 
 
+def partition_excluded_attributes(
+    row: dict[str, ScalarValue],
+    exclude_prefixes: tuple[str, ...],
+) -> tuple[dict[str, ScalarValue], dict[str, ScalarValue]]:
+    """Split `row` into `(kept, excluded)` while always retaining `_PROTECTED_ROW_KEYS`."""
+    if not exclude_prefixes:
+        return dict(row), {}
+    cleaned = tuple(p.strip() for p in exclude_prefixes if p.strip())
+    if not cleaned:
+        return dict(row), {}
+    kept: dict[str, ScalarValue] = {}
+    excluded: dict[str, ScalarValue] = {}
+    for k, v in row.items():
+        if k in _PROTECTED_ROW_KEYS or not k.startswith(cleaned):
+            kept[k] = v
+        else:
+            excluded[k] = v
+    return kept, excluded
+
+
 def _apply_exclude_prefixes(
     row: dict[str, ScalarValue],
     exclude_prefixes: tuple[str, ...],
 ) -> dict[str, ScalarValue]:
-    if not exclude_prefixes:
-        return row
-    cleaned = tuple(p.strip() for p in exclude_prefixes if p.strip())
-    if not cleaned:
-        return row
-    return {
-        k: v
-        for k, v in row.items()
-        if k in _PROTECTED_ROW_KEYS or not k.startswith(cleaned)
-    }
+    kept, _ = partition_excluded_attributes(row, exclude_prefixes)
+    return kept
+
+
+def resolve_marketplace_rows(
+    catalog: Catalog,
+    country: str,
+    *,
+    record_action: str = "partial_update",
+    profile: CatalogProfile | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
+) -> tuple[list[dict[str, ScalarValue]], int]:
+    """Select items targeting `country`, resolve attributes with `profile`, and apply excludes."""
+    selected_items, skipped = _select_marketplace_items(catalog, country)
+    resolved_rows = [
+        _apply_exclude_prefixes(
+            item.resolved_attributes(country, record_action=record_action, profile=profile),
+            exclude_prefixes,
+        )
+        for item in selected_items
+    ]
+    return resolved_rows, skipped
 
 
 def _select_marketplace_items(catalog: Catalog, country: str) -> tuple[list[ProductItem], int]:
@@ -95,14 +127,13 @@ def diff_catalog_vs_template(
 ) -> DiffReport:
     """Diff a canonical Catalog against a target Amazon template and run pre-upload validation."""
     schema = load_template_schema(template_path)
-    selected_items, skipped = _select_marketplace_items(catalog, schema.country)
-    resolved_rows = [
-        _apply_exclude_prefixes(
-            item.resolved_attributes(schema.country, record_action=record_action, profile=profile),
-            exclude_prefixes,
-        )
-        for item in selected_items
-    ]
+    resolved_rows, skipped = resolve_marketplace_rows(
+        catalog,
+        schema.country,
+        record_action=record_action,
+        profile=profile,
+        exclude_prefixes=exclude_prefixes,
+    )
     used_keys = {k for row in resolved_rows for k in row}
     mapped = tuple(sorted(k for k in used_keys if k in schema.columns_by_canonical))
     unmapped = tuple(sorted(k for k in used_keys if k not in schema.columns_by_canonical))
@@ -140,14 +171,13 @@ def compile_to_template(
         msg = f"Target must be feedType=256 (.xlsm), got {schema.fmt} ({template_path.name})."
         raise ValueError(msg)
 
-    selected_items, skipped = _select_marketplace_items(catalog, schema.country)
-    resolved_rows = [
-        _apply_exclude_prefixes(
-            item.resolved_attributes(schema.country, record_action=record_action, profile=profile),
-            exclude_prefixes,
-        )
-        for item in selected_items
-    ]
+    resolved_rows, skipped = resolve_marketplace_rows(
+        catalog,
+        schema.country,
+        record_action=record_action,
+        profile=profile,
+        exclude_prefixes=exclude_prefixes,
+    )
     issues = validate_rows(resolved_rows, schema, profile=profile)
     errors = [iss for iss in issues if iss.severity == "error"]
     if errors and not allow_errors:

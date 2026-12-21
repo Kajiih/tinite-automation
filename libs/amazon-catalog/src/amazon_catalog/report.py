@@ -280,6 +280,18 @@ class SkuSubmissionStatus:
 
 
 @dataclass(frozen=True)
+class TriagedFinding:
+    """Single `ProcessingFinding` paired with its report-level `FindingDisposition`."""
+
+    finding: ProcessingFinding
+    disposition: FindingDisposition
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize finding with its derived disposition."""
+        return self.finding.to_dict(disposition=self.disposition)
+
+
+@dataclass(frozen=True)
 class FindingGroup:
     """Deduplicated triage group collapsing attribute-family fan-out in a report."""
 
@@ -421,6 +433,25 @@ class ProcessingReport:
             ),
         )
         return tuple(groups)
+
+    def effective_sku_outcomes(self) -> dict[str, SkuOutcome]:
+        """Return worst-case effective `SkuOutcome` per SKU (including guarded cross-checks)."""
+        _, worst_by_sku = self._build_outcome_lookups()
+        return worst_by_sku
+
+    @property
+    def triaged_findings(self) -> tuple[TriagedFinding, ...]:
+        """Pair every `ProcessingFinding` with its derived `FindingDisposition`."""
+        if not self.findings:
+            return ()
+        by_row, worst_by_sku = self._build_outcome_lookups()
+        return tuple(
+            TriagedFinding(
+                finding=f,
+                disposition=self._finding_disposition(f, by_row, worst_by_sku),
+            )
+            for f in self.findings
+        )
 
     @property
     def grouped_findings(self) -> tuple[FindingGroup, ...]:

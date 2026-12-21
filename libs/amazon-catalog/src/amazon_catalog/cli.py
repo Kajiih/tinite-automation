@@ -1,4 +1,4 @@
-"""Command-line interface for amazon-catalog (`inspect`, `import`, `diff`, `compile`, `report`)."""
+"""CLI for amazon-catalog (`inspect`, `import`, `diff`, `compile`, `report`, `review`)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_templat
 from amazon_catalog.importer import import_workbook
 from amazon_catalog.profile import load_profile
 from amazon_catalog.report import parse_processing_summary
+from amazon_catalog.review import build_catalog_review
+from amazon_catalog.review_html import render_review_html
 from amazon_catalog.schema import load_template_schema
 
 if TYPE_CHECKING:
@@ -296,12 +298,45 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 1 if _print_multi_report(reports) else 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for `amazon-catalog`."""
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if isinstance(sys.stderr, io.TextIOWrapper):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+def _cmd_review(args: argparse.Namespace) -> int:
+    cat = Catalog.load_json(Path(args.catalog))
+    prof = _load_optional_profile(args.profile)
+    schemas = [load_template_schema(Path(p)) for p in (args.template or ())]
+    reports = [parse_processing_summary(Path(p)) for p in (args.report or ())]
+    rev = build_catalog_review(
+        cat,
+        profile=prof,
+        record_action=args.action,
+        exclude_prefixes=_parse_exclude_prefixes(args.exclude_prefix),
+        schemas=schemas,
+        reports=reports,
+    )
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_review_html(rev), encoding="utf-8")
+    print(
+        f"Wrote catalog review for {len(rev.markets)} market(s) "
+        f"({sum(m.total_skus for m in rev.markets)} SKU-market rows) -> {out}"
+    )
+    for note in rev.unmatched_inputs:
+        print(f"  [UNMATCHED] {note}")
+    return 0
+
+
+def _add_catalog_resolution_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--action", default="partial_update", choices=("partial_update", "full_update")
+    )
+    p.add_argument("--profile", help="Optional declarative product-line profile JSON.")
+    p.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Omit canonical keys with this prefix (repeatable, e.g. 'apparel_size#').",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amazon-catalog",
         description="Canonical Amazon catalog compiler & validator.",
@@ -323,32 +358,14 @@ def main(argv: list[str] | None = None) -> int:
     p_diff = sub.add_parser("diff", help="Diff & validate canonical JSON against a template.")
     p_diff.add_argument("catalog", help="Path to canonical catalog JSON.")
     p_diff.add_argument("template", help="Path to fresh Amazon .xlsm template.")
-    p_diff.add_argument(
-        "--action", default="partial_update", choices=("partial_update", "full_update")
-    )
-    p_diff.add_argument("--profile", help="Optional declarative product-line profile JSON.")
-    p_diff.add_argument(
-        "--exclude-prefix",
-        action="append",
-        default=[],
-        help="Omit canonical keys with this prefix (repeatable, e.g. 'apparel_size#').",
-    )
+    _add_catalog_resolution_args(p_diff)
     p_diff.set_defaults(func=_cmd_diff)
 
     p_cmp = sub.add_parser("compile", help="Compile canonical JSON into a fresh .xlsm copy.")
     p_cmp.add_argument("catalog", help="Path to canonical catalog JSON.")
     p_cmp.add_argument("template", help="Path to fresh Amazon .xlsm template.")
     p_cmp.add_argument("-o", "--output", required=True, help="Output .xlsm path.")
-    p_cmp.add_argument(
-        "--action", default="partial_update", choices=("partial_update", "full_update")
-    )
-    p_cmp.add_argument("--profile", help="Optional declarative product-line profile JSON.")
-    p_cmp.add_argument(
-        "--exclude-prefix",
-        action="append",
-        default=[],
-        help="Omit canonical keys with this prefix (repeatable, e.g. 'apparel_size#').",
-    )
+    _add_catalog_resolution_args(p_cmp)
     p_cmp.add_argument("--force", action="store_true", help="Write even with validation errors.")
     p_cmp.set_defaults(func=_cmd_compile)
 
@@ -370,7 +387,38 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_rep.set_defaults(func=_cmd_report)
 
-    args = parser.parse_args(argv)
+    p_rev = sub.add_parser(
+        "review",
+        help="Generate a standalone offline HTML review report for a canonical catalog.",
+    )
+    p_rev.add_argument("catalog", help="Path to canonical catalog JSON.")
+    p_rev.add_argument("-o", "--output", required=True, help="Output HTML file path.")
+    _add_catalog_resolution_args(p_rev)
+    p_rev.add_argument(
+        "--template",
+        action="extend",
+        nargs="+",
+        default=[],
+        help="Optional Amazon .xlsm template(s) for schema validation (repeatable/glob).",
+    )
+    p_rev.add_argument(
+        "--report",
+        action="extend",
+        nargs="+",
+        default=[],
+        help="Optional Amazon Processing Summary .xlsm file(s) to overlay post-upload triage.",
+    )
+    p_rev.set_defaults(func=_cmd_review)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `amazon-catalog`."""
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    args = _build_parser().parse_args(argv)
     try:
         return int(args.func(args))
     except (ValueError, OSError) as exc:

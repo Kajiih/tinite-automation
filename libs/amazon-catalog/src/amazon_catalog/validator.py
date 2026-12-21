@@ -32,11 +32,11 @@ _EMOJI_PICTOGRAPH_RE = re.compile(
     r"\u231A-\u231B\u23E9-\u23F3\u23F8-\u23FA\u25FD-\u25FE\u2B1B-\u2B1C\u2B50\u2B55]"
 )
 _MIN_FULL_UPDATE_COLS = 20
-_MAX_TITLE_HARD = 200
-_MAX_TITLE_MODULAR = 75
-_MAX_HIGHLIGHT = 125
+MAX_TITLE_HARD = 200
+MAX_TITLE_MODULAR = 75
+MAX_HIGHLIGHT = 125
 _TRAILING_VARIANT_PAREN_RE = re.compile(r"\s*\([^()]+\)\s*$")
-_MAX_BACKEND_KEYWORD_BYTES = 249
+MAX_BACKEND_KEYWORD_BYTES = 249
 _MIN_TLD_LEN = 2
 # Bare measurement without a size token: multi-letter units (case-insensitive) or lowercase
 # single-letter units (`g`, `l`, `m`) so apparel/baby sizes like `2L`, `3M`, `12M` never match.
@@ -286,46 +286,49 @@ def _check_fulfillment_and_id(sku: str, row: dict[str, ScalarValue]) -> list[Val
 def _check_schema_and_hygiene(
     sku: str,
     row: dict[str, ScalarValue],
-    schema: TemplateSchema,
+    schema: TemplateSchema | None,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
-    pt = str(row.get("product_type#1.value", "")).strip()
-    if schema.product_types and pt not in schema.product_types:
-        msg = f"product_type {pt!r} not in template product_types {schema.product_types}."
-        issues.append(
-            ValidationIssue("error", "PRODUCT_TYPE_MISMATCH", sku, "product_type#1.value", msg)
-        )
-
-    for ckey, val in row.items():
-        col_def = schema.columns_by_canonical.get(ckey)
-        if col_def is None:
+    if schema is not None:
+        pt = str(row.get("product_type#1.value", "")).strip()
+        if schema.product_types and pt not in schema.product_types:
+            msg = f"product_type {pt!r} not in template product_types {schema.product_types}."
             issues.append(
-                ValidationIssue(
-                    "warning",
-                    "UNMAPPED_ATTRIBUTE",
-                    sku,
-                    ckey,
-                    f"Attribute {ckey!r} does not exist in target template {schema.path.name}.",
-                ),
+                ValidationIssue("error", "PRODUCT_TYPE_MISMATCH", sku, "product_type#1.value", msg)
             )
-            continue
-        if col_def.strict_enum:
-            key_s = ("true" if val else "false") if isinstance(val, bool) else str(val)
-            if col_def.aliases.to_localized(key_s) is None:
-                sample = list(col_def.aliases.canonical_to_localized.keys())[:8]
-                msg = f"Value {val!r} is invalid for {ckey!r} (sample valid: {sample})."
-                issues.append(ValidationIssue("error", "INVALID_ENUM_VALUE", sku, ckey, msg))
-        elif (
-            ckey.startswith("recommended_browse_nodes#")
-            and col_def.aliases.canonical_to_localized
-            and col_def.aliases.to_localized(str(val)) is None
-        ):
-            valid_nodes = list(col_def.aliases.canonical_to_localized.keys())[:5]
-            msg = (
-                f"Browse node {val!r} is not listed in {schema.country} template "
-                f"(template nodes: {valid_nodes}; check for cross-marketplace paste)."
-            )
-            issues.append(ValidationIssue("warning", "BROWSE_NODE_NOT_IN_TEMPLATE", sku, ckey, msg))
+
+        for ckey, val in row.items():
+            col_def = schema.columns_by_canonical.get(ckey)
+            if col_def is None:
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        "UNMAPPED_ATTRIBUTE",
+                        sku,
+                        ckey,
+                        f"Attribute {ckey!r} does not exist in target template {schema.path.name}.",
+                    ),
+                )
+                continue
+            if col_def.strict_enum:
+                key_s = ("true" if val else "false") if isinstance(val, bool) else str(val)
+                if col_def.aliases.to_localized(key_s) is None:
+                    sample = list(col_def.aliases.canonical_to_localized.keys())[:8]
+                    msg = f"Value {val!r} is invalid for {ckey!r} (sample valid: {sample})."
+                    issues.append(ValidationIssue("error", "INVALID_ENUM_VALUE", sku, ckey, msg))
+            elif (
+                ckey.startswith("recommended_browse_nodes#")
+                and col_def.aliases.canonical_to_localized
+                and col_def.aliases.to_localized(str(val)) is None
+            ):
+                valid_nodes = list(col_def.aliases.canonical_to_localized.keys())[:5]
+                msg = (
+                    f"Browse node {val!r} is not listed in {schema.country} template "
+                    f"(template nodes: {valid_nodes}; check for cross-marketplace paste)."
+                )
+                issues.append(
+                    ValidationIssue("warning", "BROWSE_NODE_NOT_IN_TEMPLATE", sku, ckey, msg)
+                )
 
     mfr = str(row.get("manufacturer#1.value", "")).strip()
     if mfr and _DIGITS_ONLY_RE.match(mfr):
@@ -400,7 +403,7 @@ def _check_weight_pair(
 def _check_package_weight_and_full_update(
     sku: str,
     row: dict[str, ScalarValue],
-    schema: TemplateSchema,
+    schema: TemplateSchema | None,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     parentage = str(row.get("parentage_level#1.value", "")).strip().lower()
@@ -428,13 +431,11 @@ def _check_package_weight_and_full_update(
         return issues
 
     fch = str(row.get("fulfillment_availability#1.fulfillment_channel_code", "")).strip()
-    if (
-        not has_pw_val
-        and not has_pw_unit
-        and fch.startswith("AMAZON_")
-        and "item_package_weight#1.value" in schema.columns_by_canonical
+    schema_supports_pw = schema is None or (
+        "item_package_weight#1.value" in schema.columns_by_canonical
         and "item_package_weight#1.unit" in schema.columns_by_canonical
-    ):
+    )
+    if not has_pw_val and not has_pw_unit and fch.startswith("AMAZON_") and schema_supports_pw:
         issues.append(
             ValidationIssue(
                 "warning",
@@ -450,7 +451,7 @@ def _check_package_weight_and_full_update(
     if (
         id_type in _GTIN_ID_TYPES
         and _has_value(row, "amzn1.volt.ca.product_id_value")
-        and "part_number#1.value" in schema.columns_by_canonical
+        and (schema is None or "part_number#1.value" in schema.columns_by_canonical)
         and not _has_value(row, "part_number#1.value")
     ):
         issues.append(
@@ -483,7 +484,7 @@ def _title_core_without_variant(title: str) -> str:
 def _check_titles(
     sku: str,
     row: dict[str, ScalarValue],
-    schema: TemplateSchema,
+    schema: TemplateSchema | None,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     raw_title = row.get("item_name#1.value")
@@ -491,7 +492,7 @@ def _check_titles(
     title = raw_title if isinstance(raw_title, str) else ""
     highlight = raw_highlight if isinstance(raw_highlight, str) else ""
     highlight_active = bool(highlight.strip()) and (
-        "title_differentiation#1.value" in schema.columns_by_canonical
+        schema is None or "title_differentiation#1.value" in schema.columns_by_canonical
     )
     clean_title = title.strip()
     if clean_title:
@@ -506,23 +507,23 @@ def _check_titles(
                 ValidationIssue("error", "TITLE_IS_BRAND_ONLY", sku, "item_name#1.value", msg),
             )
 
-    if len(title) > _MAX_TITLE_HARD:
-        msg = f"Title is {len(title)} chars (hard Amazon limit is {_MAX_TITLE_HARD})."
+    if len(title) > MAX_TITLE_HARD:
+        msg = f"Title is {len(title)} chars (hard Amazon limit is {MAX_TITLE_HARD})."
         issues.append(ValidationIssue("error", "TITLE_TOO_LONG", sku, "item_name#1.value", msg))
-    elif len(title) > _MAX_TITLE_MODULAR:
+    elif len(title) > MAX_TITLE_MODULAR:
         sev: Severity = "error" if highlight_active else "warning"
         reason = (
-            f"Amazon suppresses Item Highlights when title exceeds {_MAX_TITLE_MODULAR} chars."
+            f"Amazon suppresses Item Highlights when title exceeds {MAX_TITLE_MODULAR} chars."
             if highlight_active
-            else f"Exceeds Amazon {_MAX_TITLE_MODULAR}-char modular title guideline."
+            else f"Exceeds Amazon {MAX_TITLE_MODULAR}-char modular title guideline."
         )
-        msg = f"Title is {len(title)} chars (> {_MAX_TITLE_MODULAR}): {reason}"
+        msg = f"Title is {len(title)} chars (> {MAX_TITLE_MODULAR}): {reason}"
         issues.append(
             ValidationIssue(sev, "TITLE_EXCEEDS_MODULAR_LIMIT", sku, "item_name#1.value", msg),
         )
 
-    if len(highlight) > _MAX_HIGHLIGHT:
-        msg = f"Item Highlight is {len(highlight)} chars (max {_MAX_HIGHLIGHT})."
+    if len(highlight) > MAX_HIGHLIGHT:
+        msg = f"Item Highlight is {len(highlight)} chars (max {MAX_HIGHLIGHT})."
         issues.append(
             ValidationIssue(
                 "error", "HIGHLIGHT_TOO_LONG", sku, "title_differentiation#1.value", msg
@@ -585,7 +586,7 @@ def _check_single_text_field(sku: str, ckey: str, raw_val: ScalarValue) -> list[
 def _check_text_and_compliance(
     sku: str,
     row: dict[str, ScalarValue],
-    schema: TemplateSchema,
+    schema: TemplateSchema | None,
 ) -> list[ValidationIssue]:
     issues = _check_titles(sku, row, schema)
     keyword_slots: list[str] = []
@@ -602,10 +603,10 @@ def _check_text_and_compliance(
     if keyword_slots:
         combined = " ".join(keyword_slots)
         byte_len = len(combined.encode("utf-8"))
-        if byte_len > _MAX_BACKEND_KEYWORD_BYTES:
+        if byte_len > MAX_BACKEND_KEYWORD_BYTES:
             msg = (
                 f"Backend keywords are {byte_len} UTF-8 bytes "
-                f"(Amazon requires < {_MAX_BACKEND_KEYWORD_BYTES + 1} bytes)."
+                f"(Amazon requires < {MAX_BACKEND_KEYWORD_BYTES + 1} bytes)."
             )
             issues.append(
                 ValidationIssue(
@@ -860,11 +861,11 @@ def _check_conditional_rules(
 
 def validate_rows(
     resolved_rows: list[dict[str, ScalarValue]],
-    schema: TemplateSchema,
+    schema: TemplateSchema | None = None,
     *,
     profile: CatalogProfile | None = None,
 ) -> list[ValidationIssue]:
-    """Validate canonical resolved SKU rows against `schema` and Amazon safety invariants."""
+    """Validate canonical resolved SKU rows against optional `schema` and Amazon safety rules."""
     issues: list[ValidationIssue] = []
     seen_skus: set[str] = set()
     parent_themes: dict[str, str] = {}
@@ -919,7 +920,8 @@ def validate_rows(
         invalid_enums = {
             iss.attribute for iss in schema_issues if iss.code == "INVALID_ENUM_VALUE"
         }
-        issues.extend(_check_conditional_rules(sku, row, schema, invalid_enums))
+        if schema is not None:
+            issues.extend(_check_conditional_rules(sku, row, schema, invalid_enums))
 
     issues.extend(_check_variation_siblings(resolved_rows))
     return issues
