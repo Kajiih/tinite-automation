@@ -112,6 +112,16 @@ def _check_parent_row(
                     "Parent SKU must not carry fulfillment_channel_code.",
                 ),
             )
+        elif key.startswith(("apparel_size#", "shapewear_size#")):
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "PARENT_HAS_SIZE_FIELD",
+                    sku,
+                    key,
+                    f"Parent SKU must not carry size attribute {key!r} (Amazon 99022).",
+                ),
+            )
         elif key.startswith(PARENT_FORBIDDEN_OFFER_PREFIXES):
             issues.append(
                 ValidationIssue(
@@ -661,6 +671,52 @@ def _check_variation_siblings(resolved_rows: list[dict[str, ScalarValue]]) -> li
     return issues
 
 
+def _check_size_and_epr(sku: str, row: dict[str, ScalarValue]) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    for prefix in ("apparel_size#1", "shapewear_size#1"):
+        if str(row.get(f"{prefix}.size_system", "")).strip() == "as3":
+            for sub in ("body_type", "height_type"):
+                key = f"{prefix}.{sub}"
+                if _has_value(row, key):
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            "AS3_DISALLOWED_SIZE_SUBFIELD",
+                            sku,
+                            key,
+                            f"{key!r} is disallowed under size_system='as3' (Amazon 90248).",
+                        ),
+                    )
+            if prefix == "apparel_size#1":
+                sz = str(row.get(f"{prefix}.size", "")).strip()
+                if sz in {"2x_s", "2x_l"}:
+                    replacement = "xx_s" if sz == "2x_s" else "xx_l"
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            "AS3_INVALID_ALPHA_SIZE",
+                            sku,
+                            f"{prefix}.size",
+                            f"Size {sz!r} is rejected under size_system='as3' (Amazon 90004205); "
+                            f"use {replacement!r}.",
+                        ),
+                    )
+    if _has_value(row, "epr_product_packaging#1.main_material") and not _has_value(
+        row, "epr_product_packaging#1.granular_materials#1.granular_material"
+    ):
+        issues.append(
+            ValidationIssue(
+                "error",
+                "INCOMPLETE_EPR_PACKAGING",
+                sku,
+                "epr_product_packaging#1.main_material",
+                "epr_product_packaging#1.main_material requires granular_materials "
+                "(Amazon 99022); omit main_material or provide granular_materials.",
+            ),
+        )
+    return issues
+
+
 def validate_rows(
     resolved_rows: list[dict[str, ScalarValue]],
     schema: TemplateSchema,
@@ -718,6 +774,7 @@ def validate_rows(
         issues.extend(_check_schema_and_hygiene(sku, row, schema))
         issues.extend(_check_package_weight_and_full_update(sku, row, schema))
         issues.extend(_check_text_and_compliance(sku, row, schema))
+        issues.extend(_check_size_and_epr(sku, row))
 
     issues.extend(_check_variation_siblings(resolved_rows))
     return issues

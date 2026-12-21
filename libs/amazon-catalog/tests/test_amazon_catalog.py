@@ -1580,3 +1580,44 @@ def test_validator_flags_product_id_on_variation_parent(
     matches = [i for i in issues if i.code == expected_code]
     assert len(matches) == 1
     assert matches[0].severity == expected_severity
+
+
+def test_validator_catches_as3_size_parent_size_and_incomplete_epr(tmp_path: Path) -> None:
+    tpl = _make_feed256_template(tmp_path / "tpl.xlsm")
+    schema = load_template_schema(tpl)
+    rows: list[dict[str, ScalarValue]] = [
+        {
+            "contribution_sku#1.value": "PARENT-1",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "parentage_level#1.value": "parent",
+            "variation_theme#1.name": "SIZE",
+            "apparel_size#1.height_type": "regular",
+        },
+        {
+            "contribution_sku#1.value": "CHILD-1",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+            "variation_theme#1.name": "SIZE",
+            "apparel_size#1.size_system": "as3",
+            "apparel_size#1.body_type": "regular",
+            "apparel_size#1.size": "2x_s",
+            "epr_product_packaging#1.main_material": "plastic",
+        },
+        {
+            "contribution_sku#1.value": "CHILD-OK",
+            "product_type#1.value": "SANITARY_NAPKIN",
+            "parentage_level#1.value": "child",
+            "child_parent_sku_relationship#1.parent_sku": "PARENT-1",
+            "variation_theme#1.name": "SIZE",
+            "apparel_size#1.size_system": "as3",
+            "apparel_size#1.size": "xx_s",
+        },
+    ]
+    issues = validate_rows(rows, schema)
+    codes_by_sku = {(i.sku, i.code) for i in issues if i.severity == "error"}
+    assert ("PARENT-1", "PARENT_HAS_SIZE_FIELD") in codes_by_sku
+    assert ("CHILD-1", "AS3_DISALLOWED_SIZE_SUBFIELD") in codes_by_sku
+    assert ("CHILD-1", "AS3_INVALID_ALPHA_SIZE") in codes_by_sku
+    assert ("CHILD-1", "INCOMPLETE_EPR_PACKAGING") in codes_by_sku
+    assert not any(sku == "CHILD-OK" for sku, _ in codes_by_sku)
