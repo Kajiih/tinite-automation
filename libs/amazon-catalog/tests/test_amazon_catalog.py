@@ -1685,7 +1685,8 @@ def _make_conditional_rules_template(path: Path) -> Path:
         "<formula>IF(PTList0,req_togPTList0epr1.granular_material,0)</formula>"
         "</cfRule></conditionalFormatting>"
         '<dataValidations count="1">'
-        f'<dataValidation type="list" sqref="J7:J1048576"><formula1>{dv_formula}</formula1>'
+        f'<dataValidation type="list" showErrorMessage="1" sqref="J7:J1048576">'
+        f"<formula1>{dv_formula}</formula1>"
         "</dataValidation></dataValidations>"
         "</worksheet>"
     )
@@ -2230,13 +2231,16 @@ def test_dependent_dropdown_edge_cases(tmp_path: Path) -> None:
             '<definedName name="tok.FIRST">\'Dropdown Lists\'!$E$1:$F$1</definedName>'
         ),
         dv_xml=(
-            '<dataValidations count="3">'
-            f'<dataValidation type="list" sqref="D7:D100">'
+            '<dataValidations count="4">'
+            f'<dataValidation type="list" showErrorMessage="1" sqref="D7:D100">'
             f"<formula1>{dv_d}</formula1></dataValidation>"
-            f'<dataValidation type="list" sqref="E7">'
+            f'<dataValidation type="list" showErrorMessage="1" sqref="E7">'
             f"<formula1>{dv_e}</formula1></dataValidation>"
-            f'<dataValidation type="list" sqref="F7:F10">'
+            f'<dataValidation type="list" showErrorMessage="1" sqref="F7:F10">'
             f"<formula1>{dv_f}</formula1></dataValidation>"
+            # Open suggestion dropdown (no showErrorMessage="1") must NOT be enforced as strict
+            f'<dataValidation type="list" sqref="C7:C10">'
+            f"<formula1>{dv_d}</formula1></dataValidation>"
             "</dataValidations>"
         ),
         dd_rows_xml=(
@@ -2255,6 +2259,7 @@ def test_dependent_dropdown_edge_cases(tmp_path: Path) -> None:
     )
     schema = load_template_schema(tpl)
     dep = schema.conditional_rules.dependent_dropdowns
+    assert 3 not in dep  # Col C: open suggestion dropdown (no showErrorMessage="1") skipped
     assert 4 in dep  # Col D: PT-only INDIRECT without VLOOKUP
     assert 5 in dep  # Col E: single-cell sqref + horizontal range + case-insensitive lookup
     assert 6 not in dep  # Col F: unparsed higher-priority INDIRECT aborted attaching rule

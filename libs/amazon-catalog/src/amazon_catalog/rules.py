@@ -851,7 +851,7 @@ def _parse_dependent_dropdowns(
 ) -> dict[int, DependentDropdownRule]:
     dep_dropdowns: dict[int, DependentDropdownRule] = {}
     for dv in sh_xml.findall(".//m:dataValidation", NS):
-        if dv.attrib.get("type") != "list":
+        if dv.attrib.get("type") != "list" or dv.attrib.get("showErrorMessage") != "1":
             continue
         col_indices = _data_sqref_columns(dv.attrib.get("sqref", ""), data_row)
         if not col_indices:
