@@ -2629,7 +2629,10 @@ def test_report_triage_provenance_grouping_and_multifile_cli(
     # Multi-file CLI prints consolidated table + [NL] actionable rollup; --json fails loudly
     assert cli_main(["report", str(pl_path), str(nl_path)]) == 1
     multi_out = capsys.readouterr().out
-    assert "Batch Summary (2 report(s)):" in multi_out
+    assert all(
+        tok in multi_out
+        for tok in ("Batch Summary (2 report(s)):", "Other Errors", "Actionable", "Untouched")
+    )
     assert "pl_clean.xlsm" in multi_out
     assert "nl_summary.xlsm" in multi_out
     assert "[NL] [BLOCKING | submitted] 99022" in multi_out

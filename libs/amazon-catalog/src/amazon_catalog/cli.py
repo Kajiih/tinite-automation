@@ -224,8 +224,9 @@ def _print_single_report(rep: ProcessingReport, *, verbose: bool) -> None:
 def _print_multi_report(reports: list[ProcessingReport]) -> bool:
     print(f"Batch Summary ({len(reports)} report(s)):")
     header = (
-        f"  {'CC':3s} | {'Proc':>4s} | {'OK':>4s} | {'Oth':>4s} | {'Fail':>4s} | "
-        f"{'Blk':>3s} | {'Act':>3s} | {'Pnd':>3s} | {'Unt':>3s} | {'Adv':>3s} | File"
+        f"  {'Market':6s} | {'Processed':>9s} | {'Succeeded':>9s} | {'Other Errors':>12s} | "
+        f"{'Failed':>6s} | {'Blocking':>8s} | {'Actionable':>10s} | {'Pending':>7s} | "
+        f"{'Untouched':>9s} | {'Advisory':>8s} | File"
     )
     print(header)
     actionable_lines: list[str] = []
@@ -239,10 +240,10 @@ def _print_multi_report(reports: list[ProcessingReport]) -> bool:
             for d in ("blocking", "actionable", "pending", "untouched", "advisory")
         }
         print(
-            f"  {rep.country:3s} | {rep.processed_count:4d} | {rep.succeeded_count:4d} | "
-            f"{rep.succeeded_with_other_errors_count:4d} | {rep.failed_count:4d} | "
-            f"{c['blocking']:3d} | {c['actionable']:3d} | {c['pending']:3d} | "
-            f"{c['untouched']:3d} | {c['advisory']:3d} | {rep.path.name}"
+            f"  {rep.country:6s} | {rep.processed_count:9d} | {rep.succeeded_count:9d} | "
+            f"{rep.succeeded_with_other_errors_count:12d} | {rep.failed_count:6d} | "
+            f"{c['blocking']:8d} | {c['actionable']:10d} | {c['pending']:7d} | "
+            f"{c['untouched']:9d} | {c['advisory']:8d} | {rep.path.name}"
         )
         if c["blocking"] or c["actionable"] or unexplained or has_unexplained_summary:
             any_actionable = True
