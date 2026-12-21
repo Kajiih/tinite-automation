@@ -70,11 +70,10 @@ tinite-automation/
     │       └── sample_asins.txt
     │
     └── amazon-catalog/             # Canonical Amazon EU Catalog Compiler & Validator
-        ├── README.md               # FeedType=256 OOXML anatomy, conditional rules, CLI
+        ├── README.md               # Amazon feedType=256 OOXML format notes
         ├── pyproject.toml          # Independent pure-Python package
-        ├── src/amazon_catalog/     # ooxml, schema, rules, catalog, profile, validator, compiler, importer, report, cli
+        ├── src/amazon_catalog/
         └── tests/
-            └── test_amazon_catalog.py
 ```
 
 ---
