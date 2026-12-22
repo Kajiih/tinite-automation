@@ -32,9 +32,28 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
     return raw.translate(_JSON_SCRIPT_ESCAPES)
 
 
-def _serialize_sku(sku: ReviewSku, country: str) -> dict[str, Any]:
+def _serialize_sku(sku: ReviewSku, country: str, record_action: str) -> dict[str, Any]:
     size_text, size_excl = sku.size_display
     id_type, id_val = sku.product_id
+    live_data: dict[str, Any] | None = None
+    if sku.live is not None:
+        lv = sku.live
+        live_data = {
+            "in_clr": lv.in_clr,
+            "in_al": lv.in_all_listings,
+            "asin": lv.live_asin,
+            "url": amazon_product_url(country, "ASIN", lv.live_asin) if lv.live_asin else None,
+            "status": lv.listing_status,
+            "offer_status": lv.offer_status,
+            "pt": lv.live_product_type,
+            "missing": lv.is_missing_live,
+            "hazard": lv.is_hazard(record_action),
+            "is_new": lv.is_new_listing(record_action),
+            "has_copy": lv.has_copy_diff,
+            "diffs": [
+                {"f": d.field, "live": d.live_value, "cat": d.catalog_value} for d in lv.diffs
+            ],
+        }
     return {
         "sku": sku.sku,
         "role": sku.role,
@@ -46,6 +65,7 @@ def _serialize_sku(sku: ReviewSku, country: str) -> dict[str, Any]:
         "id_type": id_type,
         "id_val": id_val,
         "product_url": amazon_product_url(country, id_type, id_val),
+        "live": live_data,
         "bullets": list(sku.bullets),
         "description": sku.description,
         "manual_url": sku.manual_url,
@@ -78,7 +98,7 @@ def _serialize_sku(sku: ReviewSku, country: str) -> dict[str, Any]:
     }
 
 
-def _serialize_family(fam: VariationFamily, country: str) -> dict[str, Any]:
+def _serialize_family(fam: VariationFamily, country: str, record_action: str) -> dict[str, Any]:
     mx = fam.variation_matrix
     matrix_data: dict[str, Any] | None = None
     if mx is not None:
@@ -94,9 +114,12 @@ def _serialize_family(fam: VariationFamily, country: str) -> dict[str, Any]:
         "missing_parent": fam.is_missing_parent,
         "theme": fam.variation_theme,
         "summary": fam.variation_summary,
+        "extra_live_children": list(fam.extra_live_children),
         "matrix": matrix_data,
-        "parent": _serialize_sku(fam.parent, country) if fam.parent is not None else None,
-        "children": [_serialize_sku(c, country) for c in fam.children],
+        "parent": (
+            _serialize_sku(fam.parent, country, record_action) if fam.parent is not None else None
+        ),
+        "children": [_serialize_sku(c, country, record_action) for c in fam.children],
     }
 
 
@@ -135,6 +158,24 @@ def _serialize_market(m: MarketReview) -> dict[str, Any]:
                 for g in groups
             ],
         }
+    live_data: dict[str, Any] | None = None
+    lv_sum = m.live_summary
+    if lv_sum is not None:
+        live_data = {
+            "clr_source": lv_sum.clr_source,
+            "all_listings_source": lv_sum.all_listings_source,
+            "matched": lv_sum.matched_count,
+            "missing": lv_sum.missing_count,
+            "new_count": lv_sum.new_count,
+            "al_only": lv_sum.in_all_listings_only_count,
+            "missing_parents": list(lv_sum.missing_parents),
+            "pt_diffs": lv_sum.product_type_diff_count,
+            "parent_diffs": lv_sum.parent_diff_count,
+            "asin_diffs": lv_sum.asin_diff_count,
+            "copy_diffs": lv_sum.copy_diff_count,
+            "extra_children": lv_sum.extra_children_count,
+            "hazards": lv_sum.hazard_count,
+        }
     return {
         "country": m.country,
         "template_name": m.template_name,
@@ -153,8 +194,9 @@ def _serialize_market(m: MarketReview) -> dict[str, Any]:
             for i in m.unscoped_validation_issues
         ],
         "report": rep_data,
-        "families": [_serialize_family(f, m.country) for f in m.families],
-        "standalones": [_serialize_sku(s, m.country) for s in m.standalones],
+        "live": live_data,
+        "families": [_serialize_family(f, m.country, m.record_action) for f in m.families],
+        "standalones": [_serialize_sku(s, m.country, m.record_action) for s in m.standalones],
     }
 
 
@@ -198,6 +240,11 @@ def _map_sku_strings(s: dict[str, Any], fn: Callable[[str], str | int]) -> None:
     for item in (*s["val_issues"], *s["rep_findings"]):
         item["attr"] = fn(item["attr"])
         item["msg"] = fn(item["msg"])
+    live = s.get("live")
+    if live is not None:
+        for d in live["diffs"]:
+            d["live"] = fn(d["live"])
+            d["cat"] = fn(d["cat"])
 
 
 def _map_catalog_strings(
@@ -443,6 +490,15 @@ details.triage-panel[open] > summary::before { content: "\\25BC"; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .asin-link:hover { text-decoration: underline; }
+.live-id-line { font-size: .78rem; margin-top: .15rem; }
+.diff-table { width: 100%; border-collapse: collapse; font-size: .82rem; margin-top: .35rem; }
+.diff-table th, .diff-table td {
+  padding: .3rem .45rem; border-bottom: 1px solid var(--border); text-align: left;
+  vertical-align: top;
+}
+.diff-table th { font-size: .75rem; color: var(--muted); }
+.diff-live { color: var(--muted); }
+.diff-cat { font-weight: 500; }
 @container (width < 680px) {
   .sku-table thead { display: none; }
   .sku-table, .sku-table tbody, .sku-table tr, .sku-table td { display: block; width: 100%; }
@@ -471,7 +527,15 @@ _JS = """
     s.excl_attrs.forEach(function (p) { p[0] = dec(p[0]); p[1] = dec(p[1]); });
     s.val_issues.forEach(function (i) { i.attr = dec(i.attr); i.msg = dec(i.msg); });
     s.rep_findings.forEach(function (f) { f.attr = dec(f.attr); f.msg = dec(f.msg); });
-    s._hay = [s.sku, s.title, s.highlight, s.color, s.size, s.id_val].join(" ").toLowerCase();
+    var hayBits = [s.sku, s.title, s.highlight, s.color, s.size, s.id_val];
+    if (s.live) {
+      s.live.diffs.forEach(function (d) { d.live = dec(d.live); d.cat = dec(d.cat); });
+      if (s.live.asin) hayBits.push(s.live.asin);
+      if (s.live.pt) hayBits.push(s.live.pt);
+      if (s.live.status) hayBits.push(s.live.status);
+      if (s.live.offer_status) hayBits.push(s.live.offer_status);
+    }
+    s._hay = hayBits.join(" ").toLowerCase();
     var codes = s.val_issues.map(function (i) { return i.code; })
       .concat(s.rep_findings.map(function (f) { return f.code; }));
     s._codes = codes.join(" ").toLowerCase();
@@ -500,6 +564,9 @@ _JS = """
   hydrateBoard();
 
   var isMulti = DATA.catalogs.length > 1;
+  var anyBoardLive = DATA.catalogs.some(function (cat) {
+    return cat.markets.some(function (m) { return !!m.live; });
+  });
 
   function appendChildNode(parent, item) {
     if (item === null || item === undefined || item === false) return;
@@ -571,6 +638,7 @@ _JS = """
     activeCountry: DATA.all_countries[0] || "",
     query: "",
     issuesOnly: false,
+    liveFilter: "",
     triageFilter: null
   };
   for (var ci = 0; ci < DATA.all_countries.length; ci++) {
@@ -589,6 +657,11 @@ _JS = """
 
   function skuMatchesFacet(s) {
     if (state.issuesOnly && !s.has_issue) return false;
+    if (state.liveFilter === "hazard") {
+      if (!s.live || !s.live.hazard) return false;
+    } else if (state.liveFilter === "changed") {
+      if (!s.live || (!s.live.diffs.length && !s.live.is_new)) return false;
+    }
     if (state.query) {
       var q = state.query;
       if (s._hay.indexOf(q) === -1 && s._codes.indexOf(q) === -1) return false;
@@ -611,6 +684,13 @@ _JS = """
     for (var i = 0; i < m._allSkus.length; i++) {
       if (skuMatchesFacet(m._allSkus[i])) n += 1;
     }
+    if (state.liveFilter === "hazard" && !state.query && !state.issuesOnly) {
+      for (var fi = 0; fi < m.families.length; fi++) {
+        if (m.families[fi].extra_live_children && m.families[fi].extra_live_children.length > 0) {
+          n += m.families[fi].extra_live_children.length;
+        }
+      }
+    }
     return n;
   }
 
@@ -628,6 +708,7 @@ _JS = """
 
   var marketChipsMount = el("div", { className: "chips" });
   var catalogChipsMount = el("div", { className: "chips" });
+  var liveFilterMount = el("div", { className: "chips" });
   var searchInput = el("input", {
     type: "search",
     placeholder: "Filter SKU, title, ASIN, color, error code...",
@@ -671,6 +752,7 @@ _JS = """
       marketChipsMount,
       searchInput,
       issLabel,
+      anyBoardLive ? liveFilterMount : null,
       toggleAllBtn,
       shownCountEl
     );
@@ -686,8 +768,51 @@ _JS = """
     searchInput.value = "";
     state.issuesOnly = false;
     issuesCheckbox.checked = false;
+    state.liveFilter = "";
     state.triageFilter = null;
     renderAll();
+  }
+
+  function aggLiveStats(markets) {
+    var agg = { withLive: 0, withoutClr: 0, newCount: 0, alOnly: 0, hazards: 0, copyDiffs: 0 };
+    markets.forEach(function (m) {
+      if (!m.live) return;
+      var lv = m.live;
+      agg.withLive += 1;
+      if (!lv.clr_source) agg.withoutClr += 1;
+      agg.newCount += lv.new_count;
+      agg.alOnly += lv.al_only;
+      agg.hazards += lv.hazards;
+      agg.copyDiffs += lv.copy_diffs;
+    });
+    return agg;
+  }
+
+  function appendLiveSummaryPills(cell, agg) {
+    if (agg.hazards > 0) {
+      cell.appendChild(pill(plural(agg.hazards, "hazard", "hazards"), "pill-err"));
+    }
+    if (agg.newCount > 0) {
+      cell.appendChild(pill("+" + agg.newCount + " new", "pill-info"));
+    }
+    if (agg.copyDiffs > 0) {
+      cell.appendChild(pill(plural(agg.copyDiffs, "copy diff", "copy diffs"), "pill-info"));
+    }
+    if (agg.alOnly > 0) {
+      cell.appendChild(pill(plural(agg.alOnly, "SKU", "SKUs") + " absent from CLR", "pill-warn"));
+    }
+    if (agg.withoutClr > 0) {
+      var noClrLbl = agg.withoutClr === agg.withLive
+        ? "All Listings only"
+        : (agg.withoutClr + "/" + agg.withLive + " without CLR");
+      cell.appendChild(pill(noClrLbl, "pill-muted"));
+    }
+    if (
+      agg.hazards === 0 && agg.newCount === 0 && agg.copyDiffs === 0 &&
+      agg.alOnly === 0 && agg.withoutClr === 0 && agg.withLive > 0
+    ) {
+      cell.appendChild(pill("Match", "pill-ok"));
+    }
   }
 
   function appendReportSummaryPills(cell, agg) {
@@ -761,6 +886,7 @@ _JS = """
       "Validation",
       "Post-Upload Reports"
     ];
+    if (anyBoardLive) headers.push("Live Diff");
     var tbody = el("tbody");
     DATA.catalogs.forEach(function (cat, idx) {
       var totSkus = 0;
@@ -821,6 +947,20 @@ _JS = """
         valCell,
         repCell
       );
+      if (anyBoardLive) {
+        var lAgg = aggLiveStats(cat.markets);
+        var liveCell = el("td");
+        if (lAgg.withLive === 0) {
+          liveCell.appendChild(el("span", { className: "muted", text: "No live snapshot" }));
+        } else {
+          appendLiveSummaryPills(liveCell, lAgg);
+          liveCell.appendChild(el("div", {
+            className: "muted",
+            text: lAgg.withLive + "/" + cat.markets.length + " live"
+          }));
+        }
+        tr.appendChild(liveCell);
+      }
       tbody.appendChild(tr);
     });
     brandMount.appendChild(el("h2", { id: "brand-cap", text: "Product Line Overview" }));
@@ -862,6 +1002,7 @@ _JS = """
       "Validation"
     ];
     if (anyRep) headers.push("Post-Upload Reports");
+    if (anyBoardLive) headers.push("Live Diff");
 
     var tbody = el("tbody");
     DATA.all_countries.forEach(function (cc) {
@@ -915,6 +1056,16 @@ _JS = """
         }
         tr.appendChild(rtd);
       }
+      if (anyBoardLive) {
+        var ltd = el("td");
+        var lAggM = aggLiveStats(mkts);
+        if (lAggM.withLive === 0) {
+          ltd.appendChild(el("span", { className: "muted", text: "No live snapshot" }));
+        } else {
+          appendLiveSummaryPills(ltd, lAggM);
+        }
+        tr.appendChild(ltd);
+      }
       tbody.appendChild(tr);
     });
     overviewMount.appendChild(
@@ -933,6 +1084,7 @@ _JS = """
 
   function renderSingleCatalogOverview(cat) {
     var anyRep = cat.markets.some(function (m) { return !!m.report; });
+    var anyLiveCat = cat.markets.some(function (m) { return !!m.live; });
     var headers = [
       "Market",
       "SKUs",
@@ -943,6 +1095,7 @@ _JS = """
       "Validation"
     ];
     if (anyRep) headers.push("Post-Upload Report");
+    if (anyLiveCat) headers.push("Live Diff");
 
     var tbody = el("tbody");
     cat.markets.forEach(function (m) {
@@ -986,6 +1139,12 @@ _JS = """
         if (!m.report) rtd.appendChild(el("span", { className: "muted", text: "No report" }));
         else appendReportSummaryPills(rtd, aggReportStats([m]));
         tr.appendChild(rtd);
+      }
+      if (anyLiveCat) {
+        var ltdS = el("td");
+        if (!m.live) ltdS.appendChild(el("span", { className: "muted", text: "No live snapshot" }));
+        else appendLiveSummaryPills(ltdS, aggLiveStats([m]));
+        tr.appendChild(ltdS);
       }
       tbody.appendChild(tr);
     });
@@ -1073,8 +1232,30 @@ _JS = """
   function renderChips() {
     marketChipsMount.textContent = "";
     catalogChipsMount.textContent = "";
-    var faceting = !!(state.query || state.issuesOnly);
+    liveFilterMount.textContent = "";
+    var faceting = !!(state.query || state.issuesOnly || state.liveFilter);
     var actIdxs = activeCatalogIndices();
+
+    if (anyBoardLive) {
+      [
+        ["hazard", "Live hazard"],
+        ["changed", "Live changed"]
+      ].forEach(function (pair) {
+        var key = pair[0];
+        var lbl = pair[1];
+        liveFilterMount.appendChild(el("button", {
+          type: "button",
+          className: "chip",
+          "aria-pressed": state.liveFilter === key ? "true" : "false",
+          text: lbl,
+          onclick: function () {
+            state.liveFilter = state.liveFilter === key ? "" : key;
+            renderChips();
+            renderMarket();
+          }
+        }));
+      });
+    }
 
     DATA.all_countries.forEach(function (cc) {
       var present = actIdxs.some(function (i) { return !!DATA.catalogs[i]._byCountry[cc]; });
@@ -1129,9 +1310,24 @@ _JS = """
     });
   }
 
+  function buildLiveAsinLink(live, prefix) {
+    if (!live || !isSafeHttps(live.url)) return null;
+    var link = el("a", {
+      className: "asin-link",
+      href: live.url,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      text: live.asin,
+      onclick: function (ev) { ev.stopPropagation(); }
+    });
+    if (!prefix) return link;
+    return el("span", null, el("span", { className: "muted", text: prefix }), link);
+  }
+
   function buildIdNode(s) {
+    var primary;
     if (isSafeHttps(s.product_url)) {
-      return el("a", {
+      primary = el("a", {
         className: "asin-link",
         href: s.product_url,
         target: "_blank",
@@ -1139,9 +1335,19 @@ _JS = """
         text: s.id_val,
         onclick: function (ev) { ev.stopPropagation(); }
       });
+    } else {
+      var txt = s.id_val ? ((s.id_type ? s.id_type + ": " : "") + s.id_val) : (s.id_type || "-");
+      primary = el("span", { text: txt });
     }
-    var txt = s.id_val ? ((s.id_type ? s.id_type + ": " : "") + s.id_val) : (s.id_type || "-");
-    return el("span", { text: txt });
+    var showLiveLink = s.live && isSafeHttps(s.live.url) &&
+      s.live.asin.toUpperCase() !== (s.id_val || "").toUpperCase();
+    if (!showLiveLink) return primary;
+    return el(
+      "div",
+      null,
+      el("div", null, primary),
+      el("div", { className: "live-id-line" }, buildLiveAsinLink(s.live, "Live: "))
+    );
   }
 
   function titleLengthPill(s) {
@@ -1176,6 +1382,32 @@ _JS = """
     });
     if (untouchedCount > 0) {
       container.appendChild(pill("+" + untouchedCount + " untouched/advisory", "pill-muted"));
+    }
+    if (s.live) {
+      var lv = s.live;
+      if (lv.missing) {
+        var mLbl = lv.is_new ? "New listing" : "Missing live";
+        container.appendChild(pill(mLbl, lv.is_new ? "pill-info" : "pill-err"));
+      } else {
+        if (lv.in_al && !lv.in_clr) {
+          container.appendChild(pill("All Listings only", "pill-muted"));
+        }
+        lv.diffs.forEach(function (d) {
+          if (d.f === "product_type") {
+            container.appendChild(pill("PT: " + d.live + " -> " + d.cat, "pill-err"));
+          } else if (d.f === "parent_sku" || d.f === "parentage_level") {
+            container.appendChild(pill("Hierarchy diff (" + d.f + ")", "pill-err"));
+          } else if (d.f === "asin") {
+            container.appendChild(pill("ASIN diff", "pill-err"));
+          }
+        });
+        if (lv.has_copy) {
+          var copyFields = lv.diffs
+            .filter(function (d) { return d.f === "title" || d.f === "color"; })
+            .map(function (d) { return d.f; });
+          container.appendChild(pill("Live diff: " + copyFields.join(" & "), "pill-info"));
+        }
+      }
     }
   }
 
@@ -1230,6 +1462,65 @@ _JS = """
       });
       issBox.appendChild(ul);
       grid.appendChild(issBox);
+    }
+
+    if (s.live) {
+      var lv = s.live;
+      var liveBox = el(
+        "div",
+        { className: "detail-box" },
+        el("h4", { text: "Live Seller Central Comparison" })
+      );
+      if (lv.missing) {
+        liveBox.appendChild(el("div", {
+          className: "muted",
+          text: lv.is_new
+            ? "Absent from live Seller Central (expected for new full_update listing)."
+            : "SKU is absent from the loaded live Seller Central snapshot."
+        }));
+      } else {
+        var metaBits = [];
+        if (lv.status) metaBits.push("CLR status: " + lv.status);
+        if (lv.offer_status) metaBits.push("Offer status: " + lv.offer_status);
+        if (lv.pt) metaBits.push("Live product_type: " + lv.pt);
+        if (metaBits.length) {
+          liveBox.appendChild(el("div", { className: "muted", text: metaBits.join(" · ") }));
+        }
+        if (lv.in_al && !lv.in_clr) {
+          liveBox.appendChild(el("div", {
+            className: "muted",
+            text: "Present in All Listings Report only (absent from CLR; attribute diffs skipped)."
+          }));
+        }
+        if (isSafeHttps(lv.url)) {
+          liveBox.appendChild(
+            el("div", { style: "margin-top:.25rem" }, buildLiveAsinLink(lv, "Live ASIN: "))
+          );
+        }
+        if (lv.diffs.length) {
+          var dtb = el("tbody");
+          lv.diffs.forEach(function (d) {
+            dtb.appendChild(el("tr", null,
+              el("td", { className: "sku-col", text: d.f }),
+              el("td", { className: "diff-live", text: d.live || "(empty)" }),
+              el("td", { className: "diff-cat", text: d.cat || "(empty)" })
+            ));
+          });
+          liveBox.appendChild(el("table", { className: "diff-table" },
+            el("thead", null, el("tr", null,
+              el("th", { text: "Field" }),
+              el("th", { text: "Live (Before)" }),
+              el("th", { text: "Catalog (After)" })
+            )),
+            dtb
+          ));
+        } else if (lv.in_clr) {
+          liveBox.appendChild(
+            el("div", { className: "muted", text: "No live CLR diffs on tracked fields." })
+          );
+        }
+      }
+      grid.appendChild(liveBox);
     }
 
     var exclText = s.excl_attrs.length ? (", " + s.excl_attrs.length + " excluded") : "";
@@ -1339,9 +1630,23 @@ _JS = """
     );
     if (isSafeHttps(p.product_url)) {
       head.appendChild(el("span", { className: "muted", text: "ASIN:" }));
-      head.appendChild(buildIdNode(p));
+      head.appendChild(el("a", {
+        className: "asin-link",
+        href: p.product_url,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: p.id_val,
+        onclick: function (ev) { ev.stopPropagation(); }
+      }));
+      var diffParentLive = p.live && isSafeHttps(p.live.url) &&
+        p.live.asin.toUpperCase() !== p.id_val.toUpperCase();
+      if (diffParentLive) {
+        head.appendChild(buildLiveAsinLink(p.live, "Live ASIN: "));
+      }
     } else if (p.id_val) {
       head.appendChild(buildIdNode(p));
+    } else if (p.live && isSafeHttps(p.live.url)) {
+      head.appendChild(buildLiveAsinLink(p.live, "Live ASIN: "));
     } else {
       var noAsinTip = "Omitted from catalog.json to avoid Amazon 101077/100835; " +
         "open any child ASIN link to view the live family on Amazon.";
@@ -1402,7 +1707,10 @@ _JS = """
       if (skuMatchesFilter(c, catIdx)) { matchedChildIdx[i] = true; matchedChildCount += 1; }
     });
     var totalMatched = (parentMatches ? 1 : 0) + matchedChildCount;
-    if (filtering && totalMatched === 0) return { block: null, shown: 0 };
+    var hasExtraLiveHazard = state.liveFilter === "hazard" &&
+      !state.query && !state.issuesOnly && !state.triageFilter &&
+      fam.extra_live_children && fam.extra_live_children.length > 0;
+    if (filtering && totalMatched === 0 && !hasExtraLiveHazard) return { block: null, shown: 0 };
 
     var allRows = (fam.parent ? [fam.parent] : []).concat(fam.children);
     var issueSkus = allRows.filter(function (r) { return r.has_issue; }).length;
@@ -1410,14 +1718,34 @@ _JS = """
       ? pill(plural(issueSkus, "SKU", "SKUs") + " with issues", "pill-warn")
       : pill("Clean", "pill-ok");
 
+    var sumAsinNode = null;
+    if (fam.parent && isSafeHttps(fam.parent.product_url)) {
+      sumAsinNode = el("a", {
+        className: "asin-link",
+        href: fam.parent.product_url,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: fam.parent.id_val,
+        onclick: function (ev) { ev.stopPropagation(); }
+      });
+    } else if (fam.parent && fam.parent.live && isSafeHttps(fam.parent.live.url)) {
+      sumAsinNode = buildLiveAsinLink(fam.parent.live, "Live: ");
+    }
+
     var sumTop = el("div", { className: "summary-top" },
       fam.missing_parent ? pill("MISSING PARENT", "pill-err") : pill("Parent", "pill-info"),
       el("span", { className: "sku-col", text: fam.parent_sku }),
-      fam.parent && isSafeHttps(fam.parent.product_url) ? buildIdNode(fam.parent) : null,
+      sumAsinNode,
       fam.theme ? pill(fam.theme, "pill-muted") : null,
       fam.summary ? pill(fam.summary, "pill-muted") : null,
       pill(plural(fam.children.length, "child", "children"), "pill-info"),
-      issPill
+      issPill,
+      fam.parent && fam.parent.live && fam.parent.live.missing && fam.parent.live.hazard
+        ? pill("PARENT MISSING LIVE", "pill-err")
+        : null,
+      fam.extra_live_children && fam.extra_live_children.length > 0
+        ? pill("+" + fam.extra_live_children.length + " extra live", "pill-err")
+        : null
     );
     var sumMain = el("div", { className: "summary-main" }, sumTop);
     if (fam.parent && fam.parent.title) {
@@ -1436,6 +1764,18 @@ _JS = """
       el("summary", null, sumMain)
     );
     det.appendChild(buildParentCard(fam, parentMatches));
+    if (fam.extra_live_children && fam.extra_live_children.length > 0) {
+      var extraList = fam.extra_live_children.slice(0, 12).join(", ");
+      var moreExtra = fam.extra_live_children.length > 12
+        ? (" +" + (fam.extra_live_children.length - 12) + " more")
+        : "";
+      det.appendChild(el("div", {
+        className: "banner",
+        style: "margin:.5rem .8rem",
+        text: "Extra live children under " + fam.parent_sku + " in CLR (absent from catalog): " +
+          extraList + moreExtra
+      }));
+    }
     if (!fam.children.length) return { block: det, shown: totalMatched };
 
     var famState = { filterIndices: null, filterLabel: "", activeKey: "" };
@@ -1697,6 +2037,69 @@ _JS = """
     return det;
   }
 
+  function buildLivePanel(m) {
+    var lv = m.live;
+    var srcBits = [];
+    if (lv.clr_source) srcBits.push(lv.clr_source);
+    if (lv.all_listings_source) srcBits.push(lv.all_listings_source);
+    var det = el("details", {
+      className: "triage-panel",
+      open: lv.hazards > 0 ? "" : null
+    },
+      el("summary", null,
+        el("strong", { text: "Live Ground-Truth (" + srcBits.join(" + ") + ")" }),
+        pill("Matched: " + lv.matched + "/" + m.total_skus, "pill-muted"),
+        lv.hazards > 0
+          ? pill(plural(lv.hazards, "hazard", "hazards"), "pill-err")
+          : pill("0 hazards", "pill-ok"),
+        lv.new_count > 0 ? pill("+" + lv.new_count + " new", "pill-info") : null,
+        lv.copy_diffs > 0
+          ? pill(plural(lv.copy_diffs, "copy diff", "copy diffs"), "pill-info")
+          : null,
+        !lv.clr_source ? pill("All Listings only (no CLR)", "pill-muted") : null
+      )
+    );
+    var body = el("div", { className: "triage-body" });
+    var lines = [];
+    if (lv.pt_diffs > 0) lines.push("product_type mismatches: " + lv.pt_diffs + " SKU(s)");
+    if (lv.parent_diffs > 0) {
+      lines.push("parent/parentage mismatches: " + lv.parent_diffs + " SKU(s)");
+    }
+    if (lv.asin_diffs > 0) lines.push("ASIN mismatches: " + lv.asin_diffs + " SKU(s)");
+    if (lv.missing > 0 && lv.new_count === 0) {
+      lines.push("Missing from live snapshot: " + lv.missing + " SKU(s)");
+    }
+    if (lv.new_count > 0) {
+      lines.push("New listings absent from live (full_update): " + lv.new_count + " SKU(s)");
+    }
+    if (lv.al_only > 0) {
+      lines.push("In All Listings only (absent from CLR): " + lv.al_only + " SKU(s)");
+    }
+    if (lv.extra_children > 0) {
+      lines.push("Extra live CLR children under managed parents: " + lv.extra_children);
+    }
+    if (lv.copy_diffs > 0) {
+      lines.push("Title/color diffs vs live CLR: " + lv.copy_diffs + " SKU(s)");
+    }
+    if (lines.length) {
+      body.appendChild(el("div", { className: "muted", text: lines.join(" · ") }));
+    } else {
+      body.appendChild(
+        el("div", { className: "muted", text: "All tracked live fields match catalog." })
+      );
+    }
+    if (lv.missing_parents.length) {
+      body.appendChild(el("div", {
+        className: "banner",
+        style: "margin-top:.4rem",
+        text: "Parent SKU(s) absent from live " + m.country + " snapshot: " +
+          lv.missing_parents.join(", ")
+      }));
+    }
+    det.appendChild(body);
+    return det;
+  }
+
   function renderMarket() {
     marketMount.textContent = "";
     if (!DATA.all_countries.length) return;
@@ -1721,7 +2124,7 @@ _JS = """
       return;
     }
 
-    var filtering = !!(state.query || state.issuesOnly || state.triageFilter);
+    var filtering = !!(state.query || state.issuesOnly || state.liveFilter || state.triageFilter);
     var totalFamsInView = 0;
     var totalSkusInView = 0;
     presentIdxs.forEach(function (i) {
@@ -1792,6 +2195,7 @@ _JS = """
         });
         marketMount.appendChild(uBanner);
       }
+      if (m.live) marketMount.appendChild(buildLivePanel(m));
       if (m.report) marketMount.appendChild(buildReportPanel(m, catIdx));
       secBlocks.forEach(function (b) { marketMount.appendChild(b); });
     });

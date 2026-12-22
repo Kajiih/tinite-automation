@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +14,11 @@ from amazon_catalog.board import build_board_from_manifest
 from amazon_catalog.catalog import Catalog
 from amazon_catalog.compiler import compile_to_template, diff_catalog_vs_template
 from amazon_catalog.importer import import_workbook
+from amazon_catalog.live import (
+    merge_live_snapshots,
+    parse_all_listings_report,
+    parse_clr,
+)
 from amazon_catalog.profile import load_profile
 from amazon_catalog.report import parse_processing_summary
 from amazon_catalog.review import build_catalog_review
@@ -20,8 +26,12 @@ from amazon_catalog.review_html import render_board_html, render_review_html
 from amazon_catalog.schema import load_template_schema
 
 if TYPE_CHECKING:
+    from amazon_catalog.live import LiveMarketSnapshot
     from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.report import FindingGroup, ProcessingReport, SkuSubmissionStatus
+    from amazon_catalog.review import MarketReview
+
+_COUNTRY_ARG_RE = re.compile(r"^[A-Z]{2}$")
 
 _MAX_SAMPLE_SKUS = 3
 _MAX_SAMPLE_ATTRS = 3
@@ -299,11 +309,83 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 1 if _print_multi_report(reports) else 0
 
 
+def _parse_all_listings_arg(raw: str) -> tuple[str, Path]:
+    if "=" not in raw:
+        msg = (
+            f"Invalid --all-listings argument {raw!r}: expected '<CC>=<path>' "
+            "(e.g. 'FR=FR_ALL_LISTINGS.txt')."
+        )
+        raise ValueError(msg)
+    cc_raw, path_raw = raw.split("=", 1)
+    cc = cc_raw.strip().upper()
+    if not _COUNTRY_ARG_RE.fullmatch(cc) or not path_raw.strip():
+        msg = (
+            f"Invalid --all-listings argument {raw!r}: expected 2-letter marketplace code "
+            "and non-empty path '<CC>=<path>'."
+        )
+        raise ValueError(msg)
+    return cc, Path(path_raw.strip())
+
+
+def _load_cli_live_snapshots(
+    clr_paths: list[str],
+    all_listings_args: list[str],
+) -> tuple[LiveMarketSnapshot, ...]:
+    clr_by_cc: dict[str, LiveMarketSnapshot] = {}
+    for raw in clr_paths:
+        snap = parse_clr(Path(raw))
+        if snap.country in clr_by_cc:
+            msg = f"Duplicate --clr snapshot provided for marketplace {snap.country!r}."
+            raise ValueError(msg)
+        clr_by_cc[snap.country] = snap
+
+    al_by_cc: dict[str, LiveMarketSnapshot] = {}
+    for raw in all_listings_args:
+        cc, path = _parse_all_listings_arg(raw)
+        if cc in al_by_cc:
+            msg = f"Duplicate --all-listings snapshot provided for marketplace {cc!r}."
+            raise ValueError(msg)
+        al_by_cc[cc] = parse_all_listings_report(path, country=cc)
+
+    return tuple(
+        merge_live_snapshots(clr_by_cc.get(cc), al_by_cc.get(cc))
+        for cc in sorted(set(clr_by_cc) | set(al_by_cc))
+    )
+
+
+def _format_market_live_line(m: MarketReview) -> str:
+    lv = m.live_summary
+    if lv is None:
+        return ""
+    bits = [f"matched={lv.matched_count}/{m.total_skus}"]
+    if lv.hazard_count > 0:
+        detail: list[str] = []
+        if lv.product_type_diff_count:
+            detail.append(f"pt={lv.product_type_diff_count}")
+        if lv.parent_diff_count:
+            detail.append(f"parent={lv.parent_diff_count}")
+        if lv.asin_diff_count:
+            detail.append(f"asin={lv.asin_diff_count}")
+        if m.record_action == "partial_update" and lv.missing_count:
+            detail.append(f"missing={lv.missing_count}")
+        if lv.extra_children_count:
+            detail.append(f"extra_kids={lv.extra_children_count}")
+        bits.append(f"hazards={lv.hazard_count} ({', '.join(detail)})")
+    else:
+        bits.append("hazards=0")
+    if lv.new_count > 0:
+        bits.append(f"new={lv.new_count}")
+    if lv.copy_diff_count > 0:
+        bits.append(f"copy_diffs={lv.copy_diff_count}")
+    return f"  [LIVE {m.country}] " + ", ".join(bits)
+
+
 def _cmd_review(args: argparse.Namespace) -> int:
     cat = Catalog.load_json(Path(args.catalog))
     prof = _load_optional_profile(args.profile)
     schemas = [load_template_schema(Path(p)) for p in (args.template or ())]
     reports = [parse_processing_summary(Path(p)) for p in (args.report or ())]
+    live_snaps = _load_cli_live_snapshots(args.clr or [], args.all_listings or [])
     rev = build_catalog_review(
         cat,
         profile=prof,
@@ -311,6 +393,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         exclude_prefixes=_parse_exclude_prefixes(args.exclude_prefix),
         schemas=schemas,
         reports=reports,
+        live_snapshots=live_snaps,
     )
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -319,6 +402,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
         f"Wrote catalog review for {len(rev.markets)} market(s) "
         f"({sum(m.total_skus for m in rev.markets)} SKU-market rows) -> {out}"
     )
+    for m in rev.markets:
+        if m.live_sources is not None:
+            print(_format_market_live_line(m))
     for note in rev.unmatched_inputs:
         print(f"  [UNMATCHED] {note}")
     return 0
@@ -330,16 +416,25 @@ def _cmd_board(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(render_board_html(board), encoding="utf-8")
+    live_note = (
+        f", live snapshots: {', '.join(result.live_countries)}" if result.live_countries else ""
+    )
     print(
         f"Wrote catalog board ({len(board.catalogs)} product line(s), "
-        f"{len(board.all_countries)} market(s), {board.total_sku_market_rows} SKU-market rows) "
-        f"-> {out_path}"
+        f"{len(board.all_countries)} market(s), {board.total_sku_market_rows} SKU-market rows"
+        f"{live_note}) -> {out_path}"
     )
     for cat in board.catalogs:
         rep_n = result.report_counts.get(cat.catalog_name, 0)
+        live_summaries = [lv for m in cat.markets if (lv := m.live_summary) is not None]
+        live_suffix = ""
+        if live_summaries:
+            haz = sum(lv.hazard_count for lv in live_summaries)
+            cpy = sum(lv.copy_diff_count for lv in live_summaries)
+            live_suffix = f", live({len(live_summaries)}): hazards={haz}, copy_diffs={cpy}"
         print(
             f"  - {cat.catalog_name}: {len(cat.markets)} market(s), "
-            f"{sum(m.total_skus for m in cat.markets)} rows, {rep_n} report(s)"
+            f"{sum(m.total_skus for m in cat.markets)} rows, {rep_n} report(s){live_suffix}"
         )
         for note in cat.unmatched_inputs:
             print(f"    [UNMATCHED] {note}")
@@ -432,6 +527,20 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=[],
         help="Optional Amazon Processing Summary .xlsm file(s) to overlay post-upload triage.",
+    )
+    p_rev.add_argument(
+        "--clr",
+        action="extend",
+        nargs="+",
+        default=[],
+        help="Optional Seller Central Category Listings Report .xlsm file(s) for live diff.",
+    )
+    p_rev.add_argument(
+        "--all-listings",
+        action="extend",
+        nargs="+",
+        default=[],
+        help="Optional Seller Central All Listings .txt file(s) as '<CC>=<path>' (e.g. FR=...).",
     )
     p_rev.set_defaults(func=_cmd_review)
 

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from amazon_catalog.catalog import Catalog, ScalarValue
+    from amazon_catalog.live import LiveMarketSnapshot, LiveSkuRecord
     from amazon_catalog.profile import CatalogProfile
     from amazon_catalog.report import (
         FindingDisposition,
@@ -29,6 +30,24 @@ if TYPE_CHECKING:
 
 SkuRole = Literal["parent", "child", "standalone"]
 SkuSeverity = Literal["ok", "warning", "error"]
+LiveDiffField = Literal[
+    "product_type",
+    "parentage_level",
+    "parent_sku",
+    "title",
+    "color",
+    "asin",
+]
+_CLR_ONLY_DIFF_FIELDS = frozenset({
+    "product_type",
+    "parentage_level",
+    "parent_sku",
+    "title",
+    "color",
+})
+_STRUCTURAL_DIFF_FIELDS = frozenset({"product_type", "parentage_level", "parent_sku", "asin"})
+_COPY_DIFF_FIELDS = frozenset({"title", "color"})
+_MISSING_PARENT_SENTINEL = "(missing parent_sku)"
 
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
@@ -192,6 +211,104 @@ class CollapsedSkuFinding:
 
 
 @dataclass(frozen=True)
+class LiveFieldDiff:
+    """Single live-vs-catalog field discrepancy for a SKU."""
+
+    field: LiveDiffField
+    live_value: str
+    catalog_value: str
+
+
+@dataclass(frozen=True)
+class SkuLiveOverlay:
+    """Live Seller Central snapshot status and diffs attached to a `ReviewSku`."""
+
+    in_clr: bool
+    in_all_listings: bool
+    live_asin: str = ""
+    listing_status: str = ""
+    offer_status: str = ""
+    live_product_type: str = ""
+    diffs: tuple[LiveFieldDiff, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Enforce source-presence invariants on live overlay fields and diffs."""
+        if not self.in_clr:
+            if self.listing_status or self.live_product_type:
+                msg = "CLR metadata requires in_clr=True on SkuLiveOverlay."
+                raise ValueError(msg)
+            if any(d.field in _CLR_ONLY_DIFF_FIELDS for d in self.diffs):
+                msg = "CLR-sourced diffs require in_clr=True on SkuLiveOverlay."
+                raise ValueError(msg)
+        if not self.in_all_listings and self.offer_status:
+            msg = "offer_status requires in_all_listings=True on SkuLiveOverlay."
+            raise ValueError(msg)
+        if self.is_missing_live and (self.live_asin or self.diffs):
+            msg = "Missing-live SkuLiveOverlay cannot carry live_asin or diffs."
+            raise ValueError(msg)
+
+    @property
+    def is_missing_live(self) -> bool:
+        """True when a live snapshot exists for this market, yet this SKU is absent."""
+        return not self.in_clr and not self.in_all_listings
+
+    @property
+    def has_structural_drift(self) -> bool:
+        """True on `product_type`, `parentage_level`, `parent_sku`, or `asin` mismatch."""
+        return any(d.field in _STRUCTURAL_DIFF_FIELDS for d in self.diffs)
+
+    @property
+    def has_copy_diff(self) -> bool:
+        """True on `title` or `color` diffs against live CLR."""
+        return any(d.field in _COPY_DIFF_FIELDS for d in self.diffs)
+
+    def is_hazard(self, record_action: str) -> bool:
+        """True on structural drift or (under `partial_update`) when missing live."""
+        return self.has_structural_drift or (
+            self.is_missing_live and record_action == "partial_update"
+        )
+
+    def is_new_listing(self, record_action: str) -> bool:
+        """True when missing live under `full_update` (expected new listing creation)."""
+        return self.is_missing_live and record_action == "full_update"
+
+
+@dataclass(frozen=True)
+class LiveSnapshotSources:
+    """Source filenames for a market's live Seller Central snapshot."""
+
+    clr_source: str | None = None
+    all_listings_source: str | None = None
+
+    def __post_init__(self) -> None:
+        """Require at least one live snapshot source filename."""
+        has_clr = self.clr_source is not None and bool(self.clr_source.strip())
+        has_al = self.all_listings_source is not None and bool(self.all_listings_source.strip())
+        if not has_clr and not has_al:
+            msg = "LiveSnapshotSources requires at least one of clr_source or all_listings_source."
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True)
+class MarketLiveSummary:
+    """Derived live-diff aggregate counts computed on demand from a `MarketReview`."""
+
+    clr_source: str | None
+    all_listings_source: str | None
+    matched_count: int
+    missing_count: int
+    new_count: int
+    in_all_listings_only_count: int
+    missing_parents: tuple[str, ...]
+    product_type_diff_count: int
+    parent_diff_count: int
+    asin_diff_count: int
+    copy_diff_count: int
+    extra_children_count: int
+    hazard_count: int
+
+
+@dataclass(frozen=True)
 class ReviewSku:
     """Single SKU row in a market review (primary facts only; display fields are derived)."""
 
@@ -202,6 +319,7 @@ class ReviewSku:
     upload_outcome: SkuOutcome | None = None
     report_findings: tuple[TriagedFinding, ...] = ()
     has_unexplained_report_error: bool = False
+    live: SkuLiveOverlay | None = None
 
     def __post_init__(self) -> None:
         """Freeze attribute mappings so instances remain strictly immutable."""
@@ -437,6 +555,7 @@ class VariationFamily:
     parent_sku: str
     parent: ReviewSku | None
     children: tuple[ReviewSku, ...]
+    extra_live_children: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Enforce family consistency invariants."""
@@ -566,6 +685,8 @@ class MarketReview:
     template_name: str | None = None
     unscoped_validation_issues: tuple[ValidationIssue, ...] = ()
     report: ProcessingReport | None = None
+    record_action: str = "partial_update"
+    live_sources: LiveSnapshotSources | None = None
 
     @property
     def all_skus(self) -> tuple[ReviewSku, ...]:
@@ -663,6 +784,66 @@ class MarketReview:
             return True
         return any(s.has_actionable_issue for s in self.all_skus)
 
+    @property
+    def live_summary(self) -> MarketLiveSummary | None:
+        """Derived live-diff summary for this market, or `None` if no live snapshot is loaded."""
+        if self.live_sources is None:
+            return None
+        seen: set[str] = set()
+        overlays: list[SkuLiveOverlay] = []
+        for s in self.all_skus:
+            if s.sku in seen or s.live is None:
+                continue
+            seen.add(s.sku)
+            overlays.append(s.live)
+
+        missing_parents: list[str] = []
+        seen_p: set[str] = set()
+        for fam in self.families:
+            p = fam.parent
+            if (
+                p is not None
+                and p.live is not None
+                and p.live.is_missing_live
+                and not p.live.is_new_listing(self.record_action)
+                and p.sku not in seen_p
+            ):
+                seen_p.add(p.sku)
+                missing_parents.append(p.sku)
+
+        extra_pairs = {
+            (fam.parent_sku, child_sku)
+            for fam in self.families
+            for child_sku in fam.extra_live_children
+        }
+        has_clr = self.live_sources.clr_source is not None
+        sku_hazards = sum(1 for lv in overlays if lv.is_hazard(self.record_action))
+        return MarketLiveSummary(
+            clr_source=self.live_sources.clr_source,
+            all_listings_source=self.live_sources.all_listings_source,
+            matched_count=sum(1 for lv in overlays if not lv.is_missing_live),
+            missing_count=sum(1 for lv in overlays if lv.is_missing_live),
+            new_count=sum(1 for lv in overlays if lv.is_new_listing(self.record_action)),
+            in_all_listings_only_count=(
+                sum(1 for lv in overlays if lv.in_all_listings and not lv.in_clr)
+                if has_clr
+                else 0
+            ),
+            missing_parents=tuple(missing_parents),
+            product_type_diff_count=sum(
+                1 for lv in overlays if any(d.field == "product_type" for d in lv.diffs)
+            ),
+            parent_diff_count=sum(
+                1
+                for lv in overlays
+                if any(d.field in {"parent_sku", "parentage_level"} for d in lv.diffs)
+            ),
+            asin_diff_count=sum(1 for lv in overlays if any(d.field == "asin" for d in lv.diffs)),
+            copy_diff_count=sum(1 for lv in overlays if lv.has_copy_diff),
+            extra_children_count=len(extra_pairs),
+            hazard_count=sku_hazards + len(extra_pairs),
+        )
+
 
 @dataclass(frozen=True)
 class CatalogReview:
@@ -754,7 +935,9 @@ def _index_by_country[T](
     out: dict[str, T] = {}
     for item in items:
         cc = str(getattr(item, "country", "")).strip().upper()
-        name = getattr(getattr(item, "path", None), "name", repr(item))
+        name = getattr(item, "source_label", None) or getattr(
+            getattr(item, "path", None), "name", repr(item)
+        )
         if not cc or cc == "UNKNOWN":
             msg = f"{kind} {name!r} has unknown marketplace country ({cc or 'UNKNOWN'})."
             raise ValueError(msg)
@@ -769,6 +952,7 @@ def _enumerate_markets(
     catalog: Catalog,
     schema_map: Mapping[str, TemplateSchema],
     report_map: Mapping[str, ProcessingReport],
+    live_map: Mapping[str, LiveMarketSnapshot] = MappingProxyType({}),
 ) -> list[str]:
     cat_markets = sorted({
         cc.strip().upper()
@@ -781,27 +965,154 @@ def _enumerate_markets(
     if not catalog.items:
         return []
     # Shared-only catalog (all items have empty marketplaces)
-    extra = sorted(set(schema_map) | set(report_map))
+    extra = sorted(set(schema_map) | set(report_map) | set(live_map))
     return extra or ["SHARED"]
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _kept_str(kept: Mapping[str, ScalarValue], key: str) -> str:
+    val = kept.get(key)
+    return "" if val is None else str(val).strip()
+
+
+def _is_key_excluded(
+    key: str,
+    excluded: Mapping[str, ScalarValue],
+    exclude_prefixes: tuple[str, ...],
+) -> bool:
+    return key in excluded or (bool(exclude_prefixes) and key.startswith(exclude_prefixes))
+
+
+def _clr_field_diffs(
+    kept: Mapping[str, ScalarValue],
+    excluded: Mapping[str, ScalarValue],
+    live_rec: LiveSkuRecord,
+    *,
+    record_action: str,
+    exclude_prefixes: tuple[str, ...],
+) -> list[LiveFieldDiff]:
+    diffs: list[LiveFieldDiff] = []
+    cat_pt = _kept_str(kept, "product_type#1.value")
+    if live_rec.product_type and cat_pt and live_rec.product_type.upper() != cat_pt.upper():
+        diffs.append(LiveFieldDiff("product_type", live_rec.product_type, cat_pt))
+
+    cat_pl = _kept_str(kept, "parentage_level#1.value").lower()
+    if live_rec.parentage_level.lower() != cat_pl:
+        diffs.append(LiveFieldDiff("parentage_level", live_rec.parentage_level, cat_pl))
+
+    cat_parent = _kept_str(kept, "child_parent_sku_relationship#1.parent_sku")
+    if live_rec.parent_sku != cat_parent:
+        diffs.append(LiveFieldDiff("parent_sku", live_rec.parent_sku, cat_parent))
+
+    if not _is_key_excluded("item_name#1.value", excluded, exclude_prefixes):
+        cat_title = _kept_str(kept, "item_name#1.value")
+        skip_title = record_action == "partial_update" and not cat_title
+        if not skip_title and _norm_ws(live_rec.title) != _norm_ws(cat_title):
+            diffs.append(LiveFieldDiff("title", live_rec.title, cat_title))
+
+    if not _is_key_excluded("color#1.value", excluded, exclude_prefixes):
+        cat_color = _kept_str(kept, "color#1.value")
+        skip_color = (cat_pl == "parent" and not cat_color) or (
+            record_action == "partial_update" and not cat_color
+        )
+        if not skip_color and _norm_ws(live_rec.color) != _norm_ws(cat_color):
+            diffs.append(LiveFieldDiff("color", live_rec.color, cat_color))
+    return diffs
+
+
+def _asin_field_diff(
+    kept: Mapping[str, ScalarValue],
+    excluded: Mapping[str, ScalarValue],
+    live_asin: str,
+    *,
+    exclude_prefixes: tuple[str, ...],
+) -> LiveFieldDiff | None:
+    if (
+        not live_asin
+        or _is_key_excluded("amzn1.volt.ca.product_id_type", excluded, exclude_prefixes)
+        or _is_key_excluded("amzn1.volt.ca.product_id_value", excluded, exclude_prefixes)
+    ):
+        return None
+    cat_id_type = _kept_str(kept, "amzn1.volt.ca.product_id_type").upper()
+    cat_id_val = _kept_str(kept, "amzn1.volt.ca.product_id_value").upper()
+    if cat_id_type == "ASIN" and _ASIN_RE.fullmatch(cat_id_val) and cat_id_val != live_asin:
+        return LiveFieldDiff("asin", live_asin, cat_id_val)
+    return None
+
+
+def _build_sku_live_overlay(
+    kept: Mapping[str, ScalarValue],
+    excluded: Mapping[str, ScalarValue],
+    live_rec: LiveSkuRecord | None,
+    *,
+    record_action: str,
+    exclude_prefixes: tuple[str, ...] = (),
+) -> SkuLiveOverlay:
+    if live_rec is None:
+        return SkuLiveOverlay(in_clr=False, in_all_listings=False)
+
+    cleaned_excl = tuple(p.strip() for p in exclude_prefixes if p.strip())
+    diffs = (
+        _clr_field_diffs(
+            kept,
+            excluded,
+            live_rec,
+            record_action=record_action,
+            exclude_prefixes=cleaned_excl,
+        )
+        if live_rec.in_clr
+        else []
+    )
+    asin_diff = _asin_field_diff(kept, excluded, live_rec.asin, exclude_prefixes=cleaned_excl)
+    if asin_diff is not None:
+        diffs.append(asin_diff)
+
+    return SkuLiveOverlay(
+        in_clr=live_rec.in_clr,
+        in_all_listings=live_rec.in_all_listings,
+        live_asin=live_rec.asin,
+        listing_status=live_rec.listing_status if live_rec.in_clr else "",
+        offer_status=live_rec.all_listings_status if live_rec.in_all_listings else "",
+        live_product_type=live_rec.product_type if live_rec.in_clr else "",
+        diffs=tuple(diffs),
+    )
+
+
+def _extra_live_children_for(
+    psku: str,
+    market_catalog_skus: set[str],
+    live_children_by_parent: Mapping[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    if psku == _MISSING_PARENT_SENTINEL:
+        return ()
+    live_kids = live_children_by_parent.get(psku)
+    if live_kids is None or not live_kids:
+        return ()
+    return tuple(k for k in live_kids if k not in market_catalog_skus)
 
 
 def _group_market_skus(
     skus: Sequence[ReviewSku],
+    *,
+    live_children_by_parent: Mapping[str, tuple[str, ...]] = MappingProxyType({}),
 ) -> tuple[tuple[VariationFamily, ...], tuple[ReviewSku, ...]]:
     parents_by_sku: dict[str, ReviewSku] = {}
     extra_parents: list[ReviewSku] = []
     children_by_parent: dict[str, list[ReviewSku]] = {}
     standalones: list[ReviewSku] = []
+    market_catalog_skus = {s.sku for s in skus}
 
     for s in skus:
         if s.role == "parent":
             if s.sku not in parents_by_sku:
                 parents_by_sku[s.sku] = s
             else:
-                # Preserve duplicate parent rows instead of silently dropping them
                 extra_parents.append(s)
         elif s.role == "child":
-            psku = s.parent_sku or "(missing parent_sku)"
+            psku = s.parent_sku or _MISSING_PARENT_SENTINEL
             children_by_parent.setdefault(psku, []).append(s)
         else:
             standalones.append(s)
@@ -810,7 +1121,16 @@ def _group_market_skus(
     seen_parents: set[str] = set()
     for psku, parent_obj in parents_by_sku.items():
         kids = tuple(sorted(children_by_parent.get(psku, ()), key=_size_sort_key))
-        families.append(VariationFamily(parent_sku=psku, parent=parent_obj, children=kids))
+        families.append(
+            VariationFamily(
+                parent_sku=psku,
+                parent=parent_obj,
+                children=kids,
+                extra_live_children=_extra_live_children_for(
+                    psku, market_catalog_skus, live_children_by_parent
+                ),
+            ),
+        )
         seen_parents.add(psku)
     families.extend(
         VariationFamily(parent_sku=dup_parent.sku, parent=dup_parent, children=())
@@ -818,14 +1138,60 @@ def _group_market_skus(
     )
     for psku, kids_list in sorted(children_by_parent.items()):
         if psku not in seen_parents:
+            kids = tuple(sorted(kids_list, key=_size_sort_key))
             families.append(
                 VariationFamily(
                     parent_sku=psku,
                     parent=None,
-                    children=tuple(sorted(kids_list, key=_size_sort_key)),
+                    children=kids,
+                    extra_live_children=_extra_live_children_for(
+                        psku, market_catalog_skus, live_children_by_parent
+                    ),
                 ),
             )
     return tuple(families), tuple(standalones)
+
+
+def _extract_live_sources(live_snapshot: LiveMarketSnapshot | None) -> LiveSnapshotSources | None:
+    if live_snapshot is None:
+        return None
+    return LiveSnapshotSources(
+        clr_source=live_snapshot.clr_path.name if live_snapshot.clr_path is not None else None,
+        all_listings_source=(
+            live_snapshot.all_listings_path.name
+            if live_snapshot.all_listings_path is not None
+            else None
+        ),
+    )
+
+
+def _index_validation_issues(
+    issues: Sequence[ValidationIssue],
+    known_skus: set[str],
+) -> tuple[dict[str, list[ValidationIssue]], tuple[ValidationIssue, ...]]:
+    val_by_sku: dict[str, list[ValidationIssue]] = {}
+    unscoped: list[ValidationIssue] = []
+    for iss in issues:
+        if iss.sku and iss.sku in known_skus:
+            val_by_sku.setdefault(iss.sku, []).append(iss)
+        else:
+            unscoped.append(iss)
+    return val_by_sku, tuple(unscoped)
+
+
+def _index_report_data(
+    report: ProcessingReport | None,
+) -> tuple[dict[str, SkuOutcome], set[str], dict[str, list[TriagedFinding]]]:
+    if report is None:
+        return {}, set(), {}
+    findings_by_sku: dict[str, list[TriagedFinding]] = {}
+    for tf in report.triaged_findings:
+        findings_by_sku.setdefault(tf.finding.sku, []).append(tf)
+    return (
+        report.effective_sku_outcomes(),
+        {st.sku for st in report.unexplained_error_skus},
+        findings_by_sku,
+    )
 
 
 def _build_market_review(
@@ -837,6 +1203,7 @@ def _build_market_review(
     exclude_prefixes: tuple[str, ...],
     schema: TemplateSchema | None,
     report: ProcessingReport | None,
+    live_snapshot: LiveMarketSnapshot | None = None,
 ) -> MarketReview:
     raw_rows, _ = resolve_marketplace_rows(
         catalog,
@@ -848,30 +1215,26 @@ def _build_market_review(
     partitioned = [partition_excluded_attributes(r, exclude_prefixes) for r in raw_rows]
     effective_rows = [kept for kept, _ in partitioned]
 
-    val_issues = validate_rows(effective_rows, schema, profile=profile)
-    val_by_sku: dict[str, list[ValidationIssue]] = {}
-    unscoped_val: list[ValidationIssue] = []
     known_skus = {str(r.get("contribution_sku#1.value", "")).strip() for r in effective_rows}
-    for iss in val_issues:
-        if iss.sku and iss.sku in known_skus:
-            val_by_sku.setdefault(iss.sku, []).append(iss)
-        else:
-            unscoped_val.append(iss)
-
-    outcomes_by_sku: dict[str, SkuOutcome] = (
-        report.effective_sku_outcomes() if report is not None else {}
+    val_by_sku, unscoped_val = _index_validation_issues(
+        validate_rows(effective_rows, schema, profile=profile), known_skus
     )
-    unexplained_skus: set[str] = (
-        {st.sku for st in report.unexplained_error_skus} if report is not None else set()
-    )
-    findings_by_sku: dict[str, list[TriagedFinding]] = {}
-    if report is not None:
-        for tf in report.triaged_findings:
-            findings_by_sku.setdefault(tf.finding.sku, []).append(tf)
+    outcomes_by_sku, unexplained_skus, findings_by_sku = _index_report_data(report)
 
     sku_objs: list[ReviewSku] = []
     for kept, excluded in partitioned:
         sku = str(kept.get("contribution_sku#1.value", "")).strip()
+        live_overlay = (
+            _build_sku_live_overlay(
+                kept,
+                excluded,
+                live_snapshot.skus.get(sku),
+                record_action=record_action,
+                exclude_prefixes=exclude_prefixes,
+            )
+            if live_snapshot is not None
+            else None
+        )
         sku_objs.append(
             ReviewSku(
                 sku=sku,
@@ -881,17 +1244,25 @@ def _build_market_review(
                 upload_outcome=outcomes_by_sku.get(sku),
                 report_findings=tuple(findings_by_sku.get(sku, ())),
                 has_unexplained_report_error=sku in unexplained_skus,
+                live=live_overlay,
             ),
         )
 
-    families, standalones = _group_market_skus(sku_objs)
+    families, standalones = _group_market_skus(
+        sku_objs,
+        live_children_by_parent=(
+            live_snapshot.build_children_by_parent() if live_snapshot is not None else {}
+        ),
+    )
     return MarketReview(
         country=country,
         families=families,
         standalones=standalones,
         template_name=schema.path.name if schema is not None else None,
-        unscoped_validation_issues=tuple(unscoped_val),
+        unscoped_validation_issues=unscoped_val,
         report=report,
+        record_action=record_action,
+        live_sources=_extract_live_sources(live_snapshot),
     )
 
 
@@ -904,6 +1275,7 @@ def build_catalog_review(
     exclude_prefixes: tuple[str, ...] = (),
     schemas: Sequence[TemplateSchema] = (),
     reports: Sequence[ProcessingReport] = (),
+    live_snapshots: Sequence[LiveMarketSnapshot] = (),
 ) -> CatalogReview:
     """Build a pure-Python `CatalogReview` snapshot from loaded domain objects (no disk I/O)."""
     if catalog_name is not None and not catalog_name.strip():
@@ -914,7 +1286,8 @@ def build_catalog_review(
     )
     schema_map = _index_by_country(schemas, kind="template")
     report_map = _index_by_country(reports, kind="report")
-    markets = _enumerate_markets(catalog, schema_map, report_map)
+    live_map = _index_by_country(live_snapshots, kind="live snapshot")
+    markets = _enumerate_markets(catalog, schema_map, report_map, live_map)
     market_set = set(markets)
 
     unmatched: list[str] = []
@@ -927,6 +1300,11 @@ def build_catalog_review(
                 f"Report {rep.path.name} ({cc}: processed={rep.processed_count}, "
                 f"failed={rep.failed_count}) has no matching items in catalog."
             )
+    for cc, live_snap in sorted(live_map.items()):
+        if cc not in market_set:
+            unmatched.append(
+                f"Live snapshot {live_snap.source_label} ({cc}) has no matching items in catalog."
+            )
 
     market_reviews = tuple(
         _build_market_review(
@@ -937,6 +1315,7 @@ def build_catalog_review(
             exclude_prefixes=exclude_prefixes,
             schema=schema_map.get(cc),
             report=report_map.get(cc),
+            live_snapshot=live_map.get(cc),
         )
         for cc in markets
     )
